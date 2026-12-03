@@ -43,6 +43,17 @@ async function handleSocketPayload(data) {
             } else if (data.action === "updateDamageRoll") {
                 await api.updateDamageState(data.messageId, data);
 
+            } else if (data.action === "createPendingCard") {
+                const gmIds = game.users.filter(u => u.isGM).map(u => u.id);
+                await ChatMessage.create({
+                    speaker: data.speaker || ChatMessage.getSpeaker(),
+                    content: data.content,
+                    whisper: gmIds,
+                    flags: {
+                        [MODULE_ID]: data.flags
+                    }
+                });
+
             } else if (data.action === "updateRegion") {
                 const targetScene = game.scenes.get(data.sceneId);
                 const targetRegion = targetScene?.regions.get(data.regionId);
@@ -175,6 +186,7 @@ function startTacticalStampMode(originDoc, flags, castLevel = 1) {
             await canvas.scene.createEmbeddedDocuments("Region", [{
                 name: `${originDoc?.name || "Hazard"} Zone`,
                 color: activeColor,
+                levels: canvas.level?.id ? [canvas.level.id] : [],
                 highlightMode: "coverage",
                 shapes: shapes,
                 elevation: { bottom: -1000, top: 1000 },
@@ -702,6 +714,7 @@ async function renderAoEChatCard(aoeData, isGM = game.user.isGM) {
         saveType: formattedSaveType,
         saveDC: aoeData.saveDC,
         noSave: !!aoeData.noSave,
+        pendingReview: !!aoeData.pendingReview,
         templateId: aoeData.templateId || null,
         damageTotal: aoeData.damageTotal !== undefined ? aoeData.damageTotal : null,
         damageBreakdown: aoeData.damageBreakdown ?? null,
@@ -1010,6 +1023,24 @@ Hooks.once("init", async function () {
         config: true,
         type: Boolean,
         default: true
+    });
+
+    game.settings.register(MODULE_ID, "blockAoEWithWalls", {
+        name: "Block AoEs with Walls (Line of Effect)",
+        hint: "Prevents radial AoE shapes (Bursts, Cones, Lines, Emanations) from targeting tokens behind solid walls.",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: true
+    });
+
+    game.settings.register(MODULE_ID, "gmReviewMode", {
+        name: "GM Review Mode (Whisper Cards First)",
+        hint: "New AoE resolution cards are whispered only to the GM so you can prune or adjust targets before broadcasting the card to players.",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: false
     });
 
     loadTemplates([`modules/${MODULE_ID}/templates/chat-card.hbs`, `modules/${MODULE_ID}/templates/item-config.hbs`]);
@@ -1368,7 +1399,7 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
         aoeFlags.ignoreAoE = !!aoeFlags.ignoreAoE;
         aoeFlags.isBasicSave = !!aoeFlags.isBasicSave;
         aoeFlags.excludeCaster = !!aoeFlags.excludeCaster;
-        aoeFlags.zoneHeight = aoeFlags.zoneHeight ?? existingFlags.zoneHeight ?? "";
+        aoeFlags.zoneHeight = aoeFlags.zoneHeight ?? "";
         aoeFlags.multipliers = aoeFlags.multipliers || existingFlags.multipliers || { criticalSuccess: "0", success: "0.5", failure: "1", criticalFailure: "2" };
         aoeFlags.useCustomColor = !!aoeFlags.useCustomColor;
         aoeFlags.customColor = aoeFlags.customColor || existingFlags.customColor || "#ff5500";
@@ -1652,7 +1683,8 @@ Hooks.on("createChatMessage", async (message, options, userId) => {
                     if (Date.now() - m.timestamp > 1800000) return false; 
                     
                     const f = m.flags[MODULE_ID];
-                    return f && f.targets && Object.values(f.targets).some(t => {
+                    if (!f || f.pendingReview) return false;
+                    return f.targets && Object.values(f.targets).some(t => {
                         const tok = canvas.tokens.get(t.id);
                         return tok && tok.actor?.id === actor.id && !t.hasRolled && !t.hasApplied;
                     });
@@ -1717,7 +1749,8 @@ Hooks.on("createChatMessage", async (message, options, userId) => {
                     if (Date.now() - m.timestamp > 1800000) return false; 
                     
                     const f = m.flags[MODULE_ID];
-                    return f && f.itemUuid === itemUuid && (f.damageTotal === undefined || f.damageTotal === null);
+                    if (!f || f.pendingReview) return false;
+                    return f.itemUuid === itemUuid && (f.damageTotal === undefined || f.damageTotal === null);
                 }).sort((a, b) => b.timestamp - a.timestamp);
 
                 if (recentAoEMsgs.length > 0) {
@@ -2065,6 +2098,8 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
             if (!token || !token.actor?.isOwner) btn.replaceWith('<span style="color: #777; font-style: italic; padding: 4px;">Awaiting...</span>');
         }
     });
+    const isCasterUser = message.isAuthor || (aoeData.casterUserId && aoeData.casterUserId === game.user.id);
+
     if (!isGM) {
         $html.find(".apply-damage-btn").hide();
         $html.find(".roll-all-npcs-btn").hide();
@@ -2073,11 +2108,26 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
         $html.find(".remove-target-btn").hide();
         $html.find(".add-targets-btn").hide();
         $html.find(".rescan-area-btn").hide();
+        $html.find(".aer-gm-review-banner").hide();
         $html.find(".toggle-applied-btn").css({ "pointer-events": "none", "cursor": "default" }).removeAttr("data-tooltip");
-        if (!message.isAuthor) $html.find(".roll-damage-btn").hide();
+        if (!isCasterUser) $html.find(".roll-damage-btn").hide();
     }
 
-    if (isGM || message.isAuthor) {
+    $html.find(".confirm-broadcast-btn").off("click").on("click", async (event) => {
+        event.preventDefault();
+        if (!game.user.isGM) return;
+
+        const freshMessage = game.messages.get(message.id);
+        if (!freshMessage) return;
+
+        await freshMessage.update({ [`flags.${MODULE_ID}.pendingReview`]: false });
+        const updatedMessage = game.messages.get(message.id);
+        const newHtmlContent = await renderAoEChatCard(updatedMessage.flags[MODULE_ID], game.user.isGM);
+        await updatedMessage.update({ content: newHtmlContent, whisper: [] });
+        ui.notifications.info("AoE Easy Resolve | Broadcasted resolution card to players.");
+    });
+
+    if (isGM || isCasterUser) {
         (async () => {
             let originItem = item;
             if (!originItem && aoeData.originMessageId) {
@@ -3615,6 +3665,27 @@ function getTokensInRegion(doc, originItem, overrideElevation = null) {
     const excludeCaster = !!itemFlags.excludeCaster;
     const casterActorId = originItem?.actor?.id;
 
+    // 1. NATIVE V14 LEVEL FILTERING
+    const regionLevels = doc.levels?.size > 0
+        ? doc.levels
+        : (canvas.level?.id ? new Set([canvas.level.id]) : null);
+
+    // 2. OPTIONAL LINE-OF-EFFECT WALL ORIGIN
+    let wallOrigin = null;
+    const checkWalls = game.settings.get(MODULE_ID, "blockAoEWithWalls") && !!CONFIG.Canvas?.polygonBackends?.move?.testCollision;
+    if (checkWalls && doc.shapes?.length === 1) {
+        const s = doc.shapes[0];
+        if (["circle", "ellipse", "cone", "line"].includes(s.type) && Number.isFinite(s.x) && Number.isFinite(s.y)) {
+            wallOrigin = { x: s.x, y: s.y };
+        } else if (s.type === "emanation") {
+            if (Number.isFinite(s.x) && Number.isFinite(s.y)) {
+                wallOrigin = { x: s.x, y: s.y };
+            } else if (regionObj?.center && Number.isFinite(regionObj.center.x) && Number.isFinite(regionObj.center.y)) {
+                wallOrigin = { x: regionObj.center.x, y: regionObj.center.y };
+            }
+        }
+    }
+
     let coveredSet = null;
     if (regionObj && canvas.grid?.type !== CONST.GRID_TYPES.GRIDLESS && typeof regionObj._getCoveredGridSpaceOffsets === "function") {
         try {
@@ -3631,7 +3702,9 @@ function getTokensInRegion(doc, originItem, overrideElevation = null) {
     const top = overrideElevation?.top ?? doc.elevation?.top ?? Infinity;
 
     const placeables = canvas.tokens.placeables.filter(t => {
+        if (["loot", "party"].includes(t.actor?.type)) return false;
         if (excludeCaster && casterActorId && t.actor?.id === casterActorId) return false;
+        if (regionLevels && t.document.level && !regionLevels.has(t.document.level)) return false;
 
         const elev = t.document.elevation ?? 0;
         if (elev < bottom || elev > top) return false;
@@ -3649,12 +3722,28 @@ function getTokensInRegion(doc, originItem, overrideElevation = null) {
                 const pointX = t.document.x + (w * gridSize) + (stepX / 2);
                 const pointY = t.document.y + (h * gridSize) + (stepY / 2);
 
+                let inSquare = false;
                 if (coveredSet && typeof canvas.grid?.getOffset === "function") {
                     const offset = canvas.grid.getOffset({ x: pointX, y: pointY });
-                    if (coveredSet.has(`${offset.i},${offset.j}`)) return true;
+                    inSquare = coveredSet.has(`${offset.i},${offset.j}`);
                 } else if (regionObj && typeof regionObj.testPoint === "function") {
-                    if (regionObj.testPoint({ x: pointX, y: pointY }, t.document.elevation)) return true;
+                    inSquare = regionObj.testPoint({ x: pointX, y: pointY }, t.document.elevation);
                 }
+
+                if (!inSquare) continue;
+
+                if (wallOrigin) {
+                    try {
+                        const blocked = CONFIG.Canvas.polygonBackends.move.testCollision(
+                            wallOrigin,
+                            { x: pointX, y: pointY },
+                            { type: "move", mode: "any" }
+                        );
+                        if (blocked) continue;
+                    } catch (e) {}
+                }
+
+                return true;
             }
         }
         return false;
@@ -3907,40 +3996,59 @@ async function generateTemplateCard(doc, cfg) {
         
         payload = await game.modules.get(MODULE_ID).api.runInterceptors("preRenderCard", payload) || payload;
 
+        const gmReviewMode = game.settings.get(MODULE_ID, "gmReviewMode");
+
         let htmlContent = await renderAoEChatCard({
             targets: payload.targets,
             itemName: payload.itemName,
             saveType: payload.saveType,
             saveDC: payload.saveDC,
             noSave: payload.noSave,
+            pendingReview: gmReviewMode,
             templateId: doc ? doc.id : null,
             damageTotal: null
-        }, game.user.isGM);
+        }, true);
 
         if (tauntNoticeHtml) {
             htmlContent = tauntNoticeHtml + htmlContent;
         }
 
-        await ChatMessage.create({
-            speaker: ChatMessage.getSpeaker(), content: htmlContent,
-            flags: {
-                [MODULE_ID]: {
-                    templateId: doc ? doc.id : null,
-                    documentName: doc ? doc.documentName : "ManualTarget",
-                    itemUuid: cfg.originItem ? cfg.originItem.uuid : null,
-                    itemName: payload.itemName,
-                    saveType: payload.saveType,
-                    saveDC: payload.saveDC,
-                    noSave: payload.noSave,
-                    isBasicSave: cfg.isBasicSave,
-                    targets: payload.targets,
-                    hazardDamage: cfg.hazardDamage || null,
-                    isReactive: false,
-                    originMessageId: cfg.originMessageId,
-                    castLevel: cfg.castLevel || 1
-                }
+        const cardFlags = {
+            templateId: doc ? doc.id : null,
+            documentName: doc ? doc.documentName : "ManualTarget",
+            itemUuid: cfg.originItem ? cfg.originItem.uuid : null,
+            itemName: payload.itemName,
+            saveType: payload.saveType,
+            saveDC: payload.saveDC,
+            noSave: payload.noSave,
+            pendingReview: gmReviewMode,
+            casterUserId: game.user.id,
+            isBasicSave: cfg.isBasicSave,
+            targets: payload.targets,
+            hazardDamage: cfg.hazardDamage || null,
+            isReactive: false,
+            originMessageId: cfg.originMessageId,
+            castLevel: cfg.castLevel || 1
+        };
+
+        if (gmReviewMode && !game.user.isGM) {
+            window.aoeEasyResolveRoute("createPendingCard", {
+                speaker: ChatMessage.getSpeaker(),
+                content: htmlContent,
+                flags: cardFlags
+            });
+            ui.notifications.info("AoE Easy Resolve | Sent to GM for target confirmation.");
+        } else {
+            const msgData = {
+                speaker: ChatMessage.getSpeaker(),
+                content: htmlContent,
+                flags: { [MODULE_ID]: cardFlags }
+            };
+            if (gmReviewMode) {
+                msgData.whisper = game.users.filter(u => u.isGM).map(u => u.id);
             }
-        });
+            await ChatMessage.create(msgData);
+        }
 
     } catch (err) {
         console.error("AoE Easy Resolve | CRITICAL ERROR in generateTemplateCard:", err);
@@ -4012,7 +4120,7 @@ const executeShapeProcessing = async (doc) => {
                 const aoeFlags = originItem.flags?.[MODULE_ID];
                 if (aoeFlags && aoeFlags.useOverride) {
                     saveType = aoeFlags.saveType || saveType;
-                    saveDC = aoeFlags.saveDC || saveDC;
+                    saveDC = getSystemSaveDC(originItem, aoeFlags.dcType, aoeFlags.saveDC) || saveDC;
                     if (aoeFlags.isBasicSave !== undefined) isBasicSave = aoeFlags.isBasicSave;
                 }
             }
