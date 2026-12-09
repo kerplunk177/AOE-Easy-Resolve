@@ -267,7 +267,13 @@ Hooks.once("setup", () => {
             preRenderCard: [],
             preApplyDamage: []
         },
+        getTokensInRegion: function(regionDoc, originItem = null, overrideElevation = null) {
+            return getTokensInRegion(regionDoc, originItem, overrideElevation);
+        },
 
+        createVisualBurst: function(doc, colorHex) {
+            return createVisualBurst(doc, colorHex);
+        },
         registerInterceptor: function(hookName, fn, priority = 500) {
             if (!this.interceptors[hookName]) return;
             this.interceptors[hookName].push({ fn, priority });
@@ -323,6 +329,70 @@ Hooks.once("setup", () => {
                 [`flags.${MODULE_ID}.damageFormula`]: damageData.damageFormula,
                 [`flags.${MODULE_ID}.damageTooltip`]: damageData.damageTooltip
             };
+
+            const aoeData = msg.flags?.[MODULE_ID] || {};
+            if (damageData.damageJSON && aoeData.targets) {
+                try {
+                    const pf2eDamageClass = CONFIG.Dice.rolls.find(r => r.name === "DamageRoll") || Roll;
+                    const parsedRoll = pf2eDamageClass.fromJSON(damageData.damageJSON);
+                    const rolledTypes = parsedRoll?.instances?.map(i => i.type).filter(Boolean) || [];
+                    const rolledHasVitality = rolledTypes.includes("vitality");
+                    const rolledHasVoid = rolledTypes.includes("void");
+                    const rolledHasOther = rolledTypes.some(t => t !== "vitality" && t !== "void");
+
+                    if (rolledHasVitality || rolledHasVoid) {
+                        let originItem = null;
+                        if (aoeData.originMessageId) {
+                            const originMsg = game.messages.get(aoeData.originMessageId);
+                            if (originMsg) originItem = originMsg.item;
+                        }
+                        if (!originItem && aoeData.itemUuid) {
+                            originItem = await resolveOriginUuid(aoeData.itemUuid);
+                        }
+
+                        const cardItemName = aoeData.itemName || originItem?.name || "";
+                        const isBomb = cardItemName.includes("Necrotic Bomb") || cardItemName.includes("Necrotic Blast");
+                        const isHarm = cardItemName === "Harm" || cardItemName.includes("Harm");
+
+                        if (!isBomb && !isHarm) {
+                            const itemTraits = originItem?.system?.traits?.value || [];
+                            const isHealingTrait = itemTraits.includes("healing");
+                            const aoeFlags = originItem?.flags?.[MODULE_ID] || {};
+                            const enemyBaseEffect = aoeFlags.enemyBaseEffect || "standard";
+                            const allyBaseEffect = aoeFlags.allyBaseEffect || "standard";
+                            const casterAlliance = originItem?.actor?.alliance || "party";
+
+                            for (const [tokenId, targetData] of Object.entries(aoeData.targets)) {
+                                if (targetData.hasApplied) continue;
+                                const token = canvas.tokens?.get(tokenId);
+                                if (!token?.actor) continue;
+
+                                const lifeState = getActorLifeState(token.actor);
+                                let effectType = "standard";
+
+                                if (isHealingTrait) {
+                                    if (rolledHasVitality && !rolledHasVoid) effectType = lifeState.isConstruct ? "none" : (lifeState.isVoidHealing ? "damage" : "heal");
+                                    else if (rolledHasVoid && !rolledHasVitality) effectType = lifeState.isConstruct ? "none" : (lifeState.isVoidHealing ? "heal" : "damage");
+                                    else effectType = lifeState.isLiving ? "heal" : "none";
+                                } else if (!rolledHasOther) {
+                                    if (rolledHasVitality && !rolledHasVoid) effectType = lifeState.isVoidHealing ? "damage" : "none";
+                                    else if (rolledHasVoid && !rolledHasVitality) effectType = lifeState.isLiving ? "damage" : "none";
+                                }
+
+                                const isAlly = token.actor.alliance === casterAlliance;
+                                const forcedEffect = isAlly ? allyBaseEffect : enemyBaseEffect;
+                                if (forcedEffect === "heal") effectType = "heal";
+                                if (forcedEffect === "immune") effectType = "none";
+
+                                flagUpdates[`flags.${MODULE_ID}.targets.${tokenId}.isHealing`] = effectType === "heal";
+                                flagUpdates[`flags.${MODULE_ID}.targets.${tokenId}.isImmune`] = effectType === "none";
+                            }
+                        }
+                    }
+                } catch (e) {
+                    console.warn("AoE Easy Resolve | Could not refresh vitality/void immunity from rolled damage:", e);
+                }
+            }
 
             await msg.update(flagUpdates);
 
@@ -680,6 +750,24 @@ function getSystemSaveDC(item, dcType, customDC) {
     if (dcType === "highest") return highestDC > 0 ? highestDC : fallbackLevel;
 
     return parseInt(customDC) || null;
+}
+
+function getActorLifeState(actor) {
+    if (!actor) return { isVoidHealing: false, isConstruct: false, isLiving: true };
+    const traits = actor.system?.traits?.value || [];
+    const hasTrait = (t) => traits.includes(t) || actor.traits?.has?.(t);
+    const mode = actor.modeOfBeing;
+    const isUndead = mode === "undead" || hasTrait("undead");
+    const isVoidHealing = !!(
+        actor.system?.attributes?.hp?.negativeHealing ||
+        actor.system?.attributes?.hp?.voidHealing ||
+        actor.attributes?.hp?.negativeHealing ||
+        isUndead ||
+        hasTrait("void-healing")
+    );
+    const isConstruct = mode ? mode === "construct" : (hasTrait("construct") && !hasTrait("living") && !isVoidHealing);
+    const isLiving = !isVoidHealing && !isConstruct;
+    return { isVoidHealing, isConstruct, isLiving };
 }
 
 function formatTargetsData(targetsObj) {
@@ -1396,7 +1484,9 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
 
         aoeFlags.useCustomDamage = !!aoeFlags.useCustomDamage;
         aoeFlags.isAreaDamage = !!aoeFlags.isAreaDamage;
-        aoeFlags.ignoreAoE = !!aoeFlags.ignoreAoE;
+        aoeFlags.ignoreAoE = activeTab === "wizard"
+    ? (existingFlags.ignoreAoE || false)
+    : !!aoeFlags.ignoreAoE;
         aoeFlags.isBasicSave = !!aoeFlags.isBasicSave;
         aoeFlags.excludeCaster = !!aoeFlags.excludeCaster;
         aoeFlags.zoneHeight = aoeFlags.zoneHeight ?? "";
@@ -3100,11 +3190,17 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     window.aoeEasyResolveApplying.activeSaveNote = ""; 
                     window.aoeEasyResolveApplying.activeTokenId = tokenId;
 
-                    const negativeHealing = token.actor.system.attributes.hp?.negativeHealing || false;
+                    const lifeState = getActorLifeState(token.actor);
+                    const negativeHealing = lifeState.isVoidHealing;
                     const itemTraits = originItem?.system?.traits?.value || [];
                     let isVitality = itemTraits.includes("vitality") || itemTraits.includes("positive");
                     let isVoid = itemTraits.includes("void") || itemTraits.includes("negative");
                     const isHealingTrait = itemTraits.includes("healing");
+
+                    const rolledTypes = pf2eDamageRoll?.instances?.map(i => i.type).filter(Boolean) || [];
+                    const rolledHasVitality = rolledTypes.includes("vitality");
+                    const rolledHasVoid = rolledTypes.includes("void");
+                    const rolledHasOther = rolledTypes.some(t => t !== "vitality" && t !== "void");
 
                     const cardItemName = aoeData.itemName || originItem?.name || "";
                     const isBomb = cardItemName.includes("Necrotic Bomb") || cardItemName.includes("Necrotic Blast");
@@ -3114,6 +3210,9 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                         const targetType = message.getFlag("necromancer-thrall-helper", `dmgType_${tokenId}`) || "void";
                         isVitality = (targetType === "vitality");
                         isVoid = (targetType === "void");
+                    } else if (!isHarm && (rolledHasVitality || rolledHasVoid)) {
+                        isVitality = rolledHasVitality;
+                        isVoid = rolledHasVoid;
                     }
 
                     let effectType = "standard";
@@ -3124,7 +3223,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                             effectType = negativeHealing ? "damage" : "none";
                             overrideType = "vitality";
                         } else if (isVoid) {
-                            effectType = negativeHealing ? "none" : "damage";
+                            effectType = lifeState.isLiving ? "damage" : "none";
                             overrideType = "void";
                         }
                     } else if (isHarm) {
@@ -3133,20 +3232,20 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                             effectType = negativeHealing ? "damage" : "none";
                             overrideType = "vitality";
                         } else if (harmState === "heal") {
-                            effectType = "heal";
+                            effectType = lifeState.isConstruct ? "none" : "heal";
                             overrideType = negativeHealing ? "void" : "vitality";
                         } else {
-                            effectType = negativeHealing ? "heal" : "damage";
+                            effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "heal" : "damage");
                             overrideType = "void";
                         }
                     } else {
                         if (isHealingTrait) {
-                            if (isVitality) { effectType = negativeHealing ? "damage" : "heal"; overrideType = "vitality"; }
-                            else if (isVoid) { effectType = negativeHealing ? "heal" : "damage"; overrideType = "void"; }
-                            else { effectType = negativeHealing ? "none" : "heal"; }
-                        } else {
-                            if (isVitality) { effectType = negativeHealing ? "damage" : "none"; overrideType = "vitality"; } 
-                            else if (isVoid) { effectType = negativeHealing ? "none" : "damage"; overrideType = "void"; }
+                            if (isVitality && !isVoid) { effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "damage" : "heal"); }
+                            else if (isVoid && !isVitality) { effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "heal" : "damage"); }
+                            else { effectType = lifeState.isLiving ? "heal" : "none"; }
+                        } else if (!rolledHasOther) {
+                            if (isVitality && !isVoid) { effectType = negativeHealing ? "damage" : "none"; }
+                            else if (isVoid && !isVitality) { effectType = lifeState.isLiving ? "damage" : "none"; }
                         }
                     }
 
@@ -3233,6 +3332,8 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                             } else {
                                 let damageToApply = null;
                                 let appliedPersistent = [];
+                                const hadRolledInstances = !!(pf2eDamageRoll?.instances?.length > 0);
+                                let skippedImmuneInstance = false;
 
                                 if (pf2eDamageRoll) {
                                     try {
@@ -3241,6 +3342,15 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                             for (const inst of pf2eDamageRoll.instances) {
                                                 const isPersistent = inst.persistent || inst.category === "persistent" || inst.options?.has?.("persistent") || inst.options?.includes?.("persistent");
                                                 const flavor = overrideType || inst.type || "untyped";
+
+                                                if (flavor === "vitality" && !lifeState.isVoidHealing) {
+                                                    skippedImmuneInstance = true;
+                                                    continue;
+                                                }
+                                                if (flavor === "void" && !lifeState.isLiving) {
+                                                    skippedImmuneInstance = true;
+                                                    continue;
+                                                }
 
                                                 if (isPersistent) {
                                                     if (multiplier > 0) {
@@ -3263,15 +3373,21 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                     }
                                 } 
                                 
-                                if (!damageToApply) {
+                                if (!damageToApply && !hadRolledInstances) {
                                     const fallbackTotal = Math.floor((aoeData.damageTotal || 0) * multiplier);
                                     const fallbackFlavor = overrideType || "untyped";
                                     damageToApply = await new pf2eDamageClass(`${fallbackTotal}[${fallbackFlavor}]`).evaluate();
                                 }
 
-                                const immediateTotal = damageToApply.total || 0;
+                                const immediateTotal = damageToApply?.total || 0;
 
-                                if (immediateTotal > 0 || (immediateTotal === 0 && appliedPersistent.length === 0)) {
+                                if (!damageToApply && skippedImmuneInstance && appliedPersistent.length === 0) {
+                                    window.aoeEasyResolveApplying.receipt.push({
+                                        tokenId: tokenId, speaker: { alias: token.name }, img: token.document?.texture?.src || "icons/svg/mystery-man.svg",
+                                        content: `<span style="font-weight: bold; color: #888;">Immune. Takes no damage.</span>`, saveNote: "Target is Immune",
+                                        forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false }
+                                    });
+                                } else if (damageToApply && (immediateTotal > 0 || (immediateTotal === 0 && appliedPersistent.length === 0))) {
                                     let extraTraits = new Set();
                                     if (aoeData.templateId || aoeFlags.isAreaDamage) {
                                         extraTraits.add("area-damage"); 
