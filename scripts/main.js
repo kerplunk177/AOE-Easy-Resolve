@@ -54,6 +54,11 @@ async function handleSocketPayload(data) {
                     }
                 });
 
+            } else if (data.action === "toggleMasteryType") {
+                await api.updateTargetState(data.messageId, data.tokenId, {
+                    dmgTypeOverride: data.dmgType
+                });
+
             } else if (data.action === "updateRegion") {
                 const targetScene = game.scenes.get(data.sceneId);
                 const targetRegion = targetScene?.regions.get(data.regionId);
@@ -270,6 +275,9 @@ Hooks.once("setup", () => {
         getTokensInRegion: function(regionDoc, originItem = null, overrideElevation = null) {
             return getTokensInRegion(regionDoc, originItem, overrideElevation);
         },
+        generateTemplateCard: async function(doc, cfg) {
+            return await generateTemplateCard(doc, cfg);
+        },
 
         createVisualBurst: function(doc, colorHex) {
             return createVisualBurst(doc, colorHex);
@@ -350,11 +358,13 @@ Hooks.once("setup", () => {
                             originItem = await resolveOriginUuid(aoeData.itemUuid);
                         }
 
+                        const thrallHelperActive = isThrallHelperActive();
                         const cardItemName = aoeData.itemName || originItem?.name || "";
-                        const isBomb = cardItemName.includes("Necrotic Bomb") || cardItemName.includes("Necrotic Blast");
-                        const isHarm = cardItemName === "Harm" || cardItemName.includes("Harm");
+                        const isBomb = thrallHelperActive && (cardItemName.includes("Necrotic Bomb") || cardItemName.includes("Necrotic Blast"));
+                        const isHarm = thrallHelperActive && (originItem?.system?.slug === "harm" || cardItemName === "Harm");
+                        const hasNativeMastery = !isBomb && !isHarm && !!aoeData.hasMasteryToggle;
 
-                        if (!isBomb && !isHarm) {
+                        if (!isBomb && !isHarm && !hasNativeMastery) {
                             const itemTraits = originItem?.system?.traits?.value || [];
                             const isHealingTrait = itemTraits.includes("healing");
                             const aoeFlags = originItem?.flags?.[MODULE_ID] || {};
@@ -554,9 +564,10 @@ Hooks.on("preCreateChatMessage", (message, data, options, userId) => {
         }
     }
 
-    if (window.aoeEasyResolveApplying?.isApplying && message.isAuthor) {
+    if (window.aoeEasyResolveApplying?.isApplying && (message.isAuthor || userId === game.user.id)) {
         const context = message.flags?.pf2e?.context;
-        if (context && context.type === "damage-taken") {
+        const isDamageTaken = context?.type === "damage-taken" || !!message.flags?.pf2e?.appliedDamage;
+        if (isDamageTaken) {
             const tokenId = message.speaker?.token || window.aoeEasyResolveApplying.activeTokenId;
             const token = canvas.tokens.get(tokenId);
 
@@ -768,6 +779,19 @@ function getActorLifeState(actor) {
     const isConstruct = mode ? mode === "construct" : (hasTrait("construct") && !hasTrait("living") && !isVoidHealing);
     const isLiving = !isVoidHealing && !isConstruct;
     return { isVoidHealing, isConstruct, isLiving };
+}
+
+function isThrallHelperActive() {
+    return !!game.modules.get("necromancer-thrall-helper")?.active;
+}
+
+function hasMasteryOfLifeAndDeath(actor) {
+    if (!actor?.items) return false;
+    return actor.items.some(i =>
+        i.slug === "mastery-of-life-and-death" ||
+        i.system?.slug === "mastery-of-life-and-death" ||
+        i.name?.toLowerCase().includes("mastery of life and death")
+    );
 }
 
 function formatTargetsData(targetsObj) {
@@ -1618,7 +1642,7 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
     }
 
     async _onToggleWizard(event, target) {
-        const current = this.item.getFlag(MODULE_ID, "wizardMode") ?? true;
+        const current = this.item.getFlag(MODULE_ID, "wizardMode") ?? game.settings.get(MODULE_ID, "defaultToWizard");
         await this.item.setFlag(MODULE_ID, "wizardMode", !current);
         this.render({ force: true });
     }
@@ -2189,6 +2213,42 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
         }
     });
     const isCasterUser = message.isAuthor || (aoeData.casterUserId && aoeData.casterUserId === game.user.id);
+
+    if (aoeData.hasMasteryToggle) {
+        $html.find(".target-row").each((i, el) => {
+            const tokenId = el.dataset.tokenId;
+            const tData = aoeData.targets?.[tokenId];
+            if (!tData || tData.isImmune || tData.isHealing) return;
+
+            const currentType = tData.dmgTypeOverride || "void";
+            const isVit = currentType === "vitality";
+            const bg = isVit ? "rgba(241, 196, 15, 0.2)" : "rgba(155, 89, 182, 0.25)";
+            const border = isVit ? "#f1c40f" : "#9b59b6";
+            const label = isVit ? "Vit" : "Void";
+            const icon = isVit ? "fa-sun" : "fa-skull";
+            const canToggle = isGM || isCasterUser;
+
+            const pill = $(`<button type="button" class="aer-mastery-toggle-btn" data-token-id="${tokenId}" title="Mastery of Life and Death: Click to toggle Void / Vitality" style="flex: 0 0 auto; width: auto; height: 22px; line-height: 20px; padding: 0 6px; margin-right: 4px; font-size: 0.75em; font-weight: bold; background: ${bg}; border: 1px solid ${border}; color: #fff; border-radius: 4px; cursor: ${canToggle ? "pointer" : "default"};"><i class="fas ${icon}"></i> ${label}</button>`);
+
+            if (!canToggle || tData.hasApplied) pill.prop("disabled", true);
+            $(el).find(".aer-target-identity").after(pill);
+        });
+
+        $html.find(".aer-mastery-toggle-btn").off("click").on("click", async (event) => {
+            event.preventDefault();
+            if (!isGM && !isCasterUser) return;
+            const tokenId = event.currentTarget.dataset.tokenId;
+            const freshMsg = game.messages.get(message.id);
+            const current = freshMsg?.flags?.[MODULE_ID]?.targets?.[tokenId]?.dmgTypeOverride || "void";
+            const nextType = current === "vitality" ? "void" : "vitality";
+
+            window.aoeEasyResolveRoute("toggleMasteryType", {
+                messageId: message.id,
+                tokenId: tokenId,
+                dmgType: nextType
+            });
+        });
+    }
 
     if (!isGM) {
         $html.find(".apply-damage-btn").hide();
@@ -3202,12 +3262,18 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     const rolledHasVoid = rolledTypes.includes("void");
                     const rolledHasOther = rolledTypes.some(t => t !== "vitality" && t !== "void");
 
+                    const thrallHelperActive = isThrallHelperActive();
                     const cardItemName = aoeData.itemName || originItem?.name || "";
-                    const isBomb = cardItemName.includes("Necrotic Bomb") || cardItemName.includes("Necrotic Blast");
-                    const isHarm = cardItemName === "Harm" || cardItemName.includes("Harm");
+                    const isBomb = thrallHelperActive && (cardItemName.includes("Necrotic Bomb") || cardItemName.includes("Necrotic Blast"));
+                    const isHarm = thrallHelperActive && (originItem?.system?.slug === "harm" || cardItemName === "Harm");
+                    const hasNativeMastery = !isBomb && !isHarm && !!aoeData.hasMasteryToggle;
 
                     if (isBomb) {
                         const targetType = message.getFlag("necromancer-thrall-helper", `dmgType_${tokenId}`) || "void";
+                        isVitality = (targetType === "vitality");
+                        isVoid = (targetType === "void");
+                    } else if (hasNativeMastery) {
+                        const targetType = targetData.dmgTypeOverride || (rolledHasVitality && !rolledHasVoid ? "vitality" : "void");
                         isVitality = (targetType === "vitality");
                         isVoid = (targetType === "void");
                     } else if (!isHarm && (rolledHasVitality || rolledHasVoid)) {
@@ -3236,6 +3302,14 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                             overrideType = negativeHealing ? "void" : "vitality";
                         } else {
                             effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "heal" : "damage");
+                            overrideType = "void";
+                        }
+                    } else if (hasNativeMastery) {
+                        if (isVitality) {
+                            effectType = negativeHealing ? "damage" : "none";
+                            overrideType = "vitality";
+                        } else if (isVoid) {
+                            effectType = lifeState.isLiving ? "damage" : "none";
                             overrideType = "void";
                         }
                     } else {
@@ -4064,19 +4138,36 @@ async function generateTemplateCard(doc, cfg) {
         const enemyBaseEffect = cfg.originItem?.flags?.[MODULE_ID]?.enemyBaseEffect || "standard";
         const allyBaseEffect = cfg.originItem?.flags?.[MODULE_ID]?.allyBaseEffect || "standard";
         const casterAlliance = cfg.originItem?.actor?.alliance || "party";
+        const thrallHelperActive = isThrallHelperActive();
+const cardName = cfg.itemName || cfg.originItem?.name || "";
+const isThrallHandled = thrallHelperActive && (
+    cardName.includes("Necrotic Bomb") ||
+    cardName.includes("Necrotic Blast") ||
+    cfg.originItem?.system?.slug === "harm" ||
+    cardName === "Harm"
+);
+const enableNativeMastery = !isThrallHandled && hasMasteryOfLifeAndDeath(cfg.originItem?.actor) && (isVitality || isVoid) && !isHealingTrait;
 
         const targetsData = {};
         targetedTokens.forEach(t => {
-            const negativeHealing = t.actor?.system?.attributes?.hp?.negativeHealing || false;
+            const lifeState = getActorLifeState(t.actor);
+            const negativeHealing = lifeState.isVoidHealing;
             let effectType = "standard";
+            let dmgTypeOverride = null;
 
-            if (isHealingTrait) {
-                if (isVitality) effectType = negativeHealing ? "damage" : "heal";
-                else if (isVoid) effectType = negativeHealing ? "heal" : "damage";
-                else effectType = negativeHealing ? "none" : "heal";
+            if (enableNativeMastery) {
+                if (lifeState.isConstruct) {
+                    effectType = "none";
+                } else {
+                    dmgTypeOverride = negativeHealing ? "vitality" : "void";
+                }
+            } else if (isHealingTrait) {
+                if (isVitality) effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "damage" : "heal");
+                else if (isVoid) effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "heal" : "damage");
+                else effectType = lifeState.isLiving ? "heal" : "none";
             } else {
                 if (isVitality) effectType = negativeHealing ? "damage" : "none";
-                else if (isVoid) effectType = negativeHealing ? "none" : "damage";
+                else if (isVoid) effectType = lifeState.isLiving ? "damage" : "none";
             }
 
             if (effectType === "standard" && cfg.hazardDamage && cfg.hazardDamage.includes("healing")) effectType = negativeHealing ? "none" : "heal";
@@ -4091,7 +4182,8 @@ async function generateTemplateCard(doc, cfg) {
             targetsData[t.id] = { 
                 id: t.id, name: t.name, img: t.texture.src, hasRolled: false, rollTotal: null, 
                 degreeOfSuccess: null, isHealing: effectType === "heal", isImmune: effectType === "none",
-                hasApplied: false
+                hasApplied: false,
+                ...(dmgTypeOverride ? { dmgTypeOverride } : {})
             };
         });
 //const itemFlags = cfg.originItem?.flags?.[MODULE_ID] || {};
@@ -4138,6 +4230,7 @@ async function generateTemplateCard(doc, cfg) {
             saveDC: payload.saveDC,
             noSave: payload.noSave,
             pendingReview: gmReviewMode,
+            hasMasteryToggle: enableNativeMastery,
             casterUserId: game.user.id,
             isBasicSave: cfg.isBasicSave,
             targets: payload.targets,
