@@ -2355,21 +2355,66 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
             window.aoeEasyResolveRollingDamage = true;
             window.aoeEasyResolveDamageRollData = null;
 
-            const rollOptions = { event: event };
-            if (aoeData.castLevel) rollOptions.spellLevel = parseInt(aoeData.castLevel, 10);
+            let directRoll = null;
+            try {
+                const rollOptions = { event: event };
+                if (aoeData.castLevel) rollOptions.spellLevel = parseInt(aoeData.castLevel, 10);
 
-            await originItem.rollDamage(rollOptions);
-            await new Promise(resolve => setTimeout(resolve, 50));
-            
-            if (window.aoeEasyResolveDamageRollData && window.aoeEasyResolveDamageRollData.rolls?.length > 0) {
-                dRoll = window.aoeEasyResolveDamageRollData.rolls[0];
-                rollFlags = window.aoeEasyResolveDamageRollData.flags;
+                if (typeof originItem.rollDamage === "function") {
+                    await originItem.rollDamage(rollOptions);
+                } else {
+                    const actions = originItem.actor?.system?.actions || [];
+                    const matching = actions.filter(a => a.item?.id === originItem.id);
+
+                    let targetAction = matching.find(a => ["area-fire", "auto-fire"].includes(a.type) && typeof a.damage === "function");
+                    if (!targetAction) {
+                        for (const a of matching) {
+                            const alt = a.altUsages?.find(u => ["area-fire", "auto-fire"].includes(u.type) && typeof u.damage === "function");
+                            if (alt) { targetAction = alt; break; }
+                        }
+                    }
+                    if (!targetAction) targetAction = matching.find(a => typeof a.damage === "function");
+
+                    if (targetAction) {
+                        directRoll = await targetAction.damage({ event });
+                    } else {
+                        const dmg = originItem.system.damage;
+                        const pf2eDamageClass = CONFIG.Dice.rolls.find(r => r.name === "DamageRoll") || Roll;
+                        const rollData = originItem.getRollData ? originItem.getRollData() : {};
+
+                        let rawFormula = null;
+                        if (dmg.formula) {
+                            const dmgType = dmg.type || (dmg.kind === "healing" ? "healing" : "");
+                            rawFormula = (dmgType && !dmg.formula.includes("[")) ? `(${dmg.formula})[${dmgType}]` : dmg.formula;
+                        } else if (dmg.dice && dmg.die) {
+                            const mod = dmg.modifier ? ` + ${dmg.modifier}` : "";
+                            const base = `${dmg.dice}${dmg.die}${mod}`;
+                            rawFormula = dmg.damageType ? `(${base})[${dmg.damageType}]` : base;
+                        }
+
+                        if (rawFormula) {
+                            const parsed = Roll.replaceFormulaData(rawFormula, rollData);
+                            directRoll = await new pf2eDamageClass(parsed, rollData).evaluate();
+                        }
+                    }
+                }
+
+                await new Promise(resolve => setTimeout(resolve, 50));
+
+                if (window.aoeEasyResolveDamageRollData && window.aoeEasyResolveDamageRollData.rolls?.length > 0) {
+                    dRoll = window.aoeEasyResolveDamageRollData.rolls[0];
+                    rollFlags = window.aoeEasyResolveDamageRollData.flags;
+                } else if (directRoll && typeof directRoll.toJSON === "function") {
+                    dRoll = directRoll;
+                }
+            } catch (err) {
+                console.error("AoE Easy Resolve | Native damage roll failed:", err);
+            } finally {
+                window.aoeEasyResolveRollingDamage = false;
             }
-            
-            window.aoeEasyResolveRollingDamage = false;
 
             if (!dRoll) {
-                ui.notifications.error("AoE Easy Resolve | Could not intercept damage roll.");
+                ui.notifications.error("AoE Easy Resolve | Could not roll or intercept damage for this item.");
                 return;
             }
         } else {
