@@ -9,7 +9,7 @@
     
     {{#if (ne damageTotal null)}}
       <div style="display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 5px;">
-        <span class="aer-damage-roll" style="margin-top: 0; display: inline;" data-tooltip="{{#if damageTooltip}}{{damageTooltip}}{{else}}{{damageFormula}}{{/if}}" data-tooltip-direction="UP">
+        <span class="aer-damage-roll" style="margin-top: 0;" data-tooltip="{{#if damageTooltip}}{{damageTooltip}}{{else}}{{damageFormula}}{{/if}}" data-tooltip-direction="UP">
           {{localize "AOE.Chat.Damage"}} {{#if damageBreakdown}}{{damageBreakdown}}{{else}}{{damageTotal}}{{/if}}
         </span>
         <button type="button" class="edit-damage-btn aer-btn-dos" data-tooltip="Edit Damage" style="width: auto; flex: 0 0 auto; font-size: 0.85em;">

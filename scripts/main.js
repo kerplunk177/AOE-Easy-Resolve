@@ -1,19 +1,6 @@
 console.log("AoE Easy Resolve | Script loaded successfully.");
 const MODULE_ID = "aoe-easy-resolve";
 
-// --- SOCKETLIB INTEGRATION ---
-window.aoeSocket = null;
-
-Hooks.once("setup", () => {
-    if (game.modules.get("socketlib")?.active) {
-        window.aoeSocket = socketlib.registerModule(MODULE_ID);
-        window.aoeSocket.register("handleSocketPayload", handleSocketPayload);
-        console.log("AoE Easy Resolve | 🔌 Socketlib integrated successfully.");
-    } else {
-        console.warn("AoE Easy Resolve | Socketlib is not active. Player functionality will be disabled.");
-    }
-});
-
 window.aoeEasyResolveCache = null;
 window.aoeEasyResolveQueue = Promise.resolve();
 window.aoeEasyResolveDebounce = {};
@@ -309,16 +296,18 @@ Hooks.once("setup", () => {
                 return;
             }
 
-            let flagUpdates = {};
+            const nextFlags = foundry.utils.deepClone(msg.flags[MODULE_ID] || {});
+            nextFlags.targets = nextFlags.targets || {};
+            nextFlags.targets[tokenId] = { ...(nextFlags.targets[tokenId] || {}), ...stateChanges };
+
+            let updatePayload = {
+                content: await renderAoEChatCard(nextFlags, true)
+            };
             for (const [key, val] of Object.entries(stateChanges)) {
-                flagUpdates[`flags.${MODULE_ID}.targets.${tokenId}.${key}`] = val;
+                updatePayload[`flags.${MODULE_ID}.targets.${tokenId}.${key}`] = val;
             }
 
-            await msg.update(flagUpdates);
-            const freshMsg = game.messages.get(messageId);
-            const newHtmlContent = await renderAoEChatCard(freshMsg.flags[MODULE_ID], true);
-
-            await freshMsg.update({ content: newHtmlContent });
+            await msg.update(updatePayload);
             console.log(`AoE Easy Resolve | Target Save UI Updated Successfully.`);
         },
 
@@ -404,12 +393,11 @@ Hooks.once("setup", () => {
                 }
             }
 
+            const expandedUpdates = foundry.utils.expandObject(flagUpdates).flags?.[MODULE_ID] || {};
+            const nextFlags = foundry.utils.mergeObject(foundry.utils.deepClone(aoeData), expandedUpdates, { inplace: false });
+            flagUpdates.content = await renderAoEChatCard(nextFlags, true);
+
             await msg.update(flagUpdates);
-
-            const freshMsg = game.messages.get(messageId);
-            const newHtmlContent = await renderAoEChatCard(freshMsg.flags[MODULE_ID], true);
-
-            await freshMsg.update({ content: newHtmlContent });
             console.log(`AoE Easy Resolve | Damage Roll UI Updated Successfully.`);
         },
 
@@ -554,8 +542,9 @@ Hooks.once("setup", () => {
 
 Hooks.on("preCreateChatMessage", (message, data, options, userId) => {
     if (game.settings.get(MODULE_ID, "disableAutomation")) return;
-    if (window.aoeEasyResolveRollingDamage && message.isAuthor) {
-        if (message.rolls?.length > 0 || (message.flags?.pf2e?.context?.type || "").includes("damage")) {
+    if (window.aoeEasyResolveRollingDamage && (message.isAuthor || userId === game.user.id)) {
+        const isDamageRoll = message.rolls?.some(r => r.constructor?.name === "DamageRoll") || (message.flags?.pf2e?.context?.type || "").includes("damage");
+        if (isDamageRoll) {
             window.aoeEasyResolveDamageRollData = {
                 rolls: message.rolls,
                 flags: message.flags
@@ -568,7 +557,7 @@ Hooks.on("preCreateChatMessage", (message, data, options, userId) => {
         const context = message.flags?.pf2e?.context;
         const isDamageTaken = context?.type === "damage-taken" || !!message.flags?.pf2e?.appliedDamage;
         if (isDamageTaken) {
-            const tokenId = message.speaker?.token || window.aoeEasyResolveApplying.activeTokenId;
+            const tokenId = window.aoeEasyResolveApplying.activeTokenId || message.speaker?.token;
             const token = canvas.tokens.get(tokenId);
 
             let pf2eIWR = [];
@@ -579,7 +568,7 @@ Hooks.on("preCreateChatMessage", (message, data, options, userId) => {
             if (jsonMatches) {
                 jsonMatches.forEach(obj => {
                     let strVals = [...obj.matchAll(/"(?:category|type|damageType)"\s*:\s*"([^"]+)"/gi)].map(m => m[1]);
-                    let numVal = obj.match(/"(?:adjustment|value|amount|ignored|reduced|magnitude)"\s*:\s*"?(\d+)"?/i)?.[1] || "";
+                    let numVal = obj.match(/"(?:adjustment|value|amount|ignored|reduced|magnitude)"\s*:\s*"?(-?\d+)"?/i)?.[1] || "";
 
                     if (strVals.length > 0) {
                         let uniqueVals = [...new Set(strVals.map(s => s.toLowerCase()))];
@@ -2116,11 +2105,12 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
                         itemName: item?.name || "Targeted Effects", 
                         saveType: finalType, 
                         saveDC: finalDC, 
-                        isBasicSave: item?.system?.defense?.save?.basic ?? true, 
+                        isBasicSave: flags.useOverride ? (flags.isBasicSave ?? true) : (item?.system?.defense?.save?.basic ?? true), 
                         originItem: item, 
                         hazardDamage: flags.hazardDamage || null,
                         hazardDuration: flags.hazardDuration || null,
                         originMessageId: message.id,
+                        castLevel: message.flags?.pf2e?.origin?.castLevel || item?.system?.level?.value || 1,
                         preselectedTargets: targets
                     });
                     
@@ -2158,7 +2148,8 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
             dc: finalDC, 
             type: finalType, 
             hazardDuration: aoeFlags.hazardDuration || null, 
-            originMessageId: message.id 
+            originMessageId: message.id,
+            castLevel: message.flags?.pf2e?.origin?.castLevel || item?.system?.level?.value || 1
         };
     });
 
@@ -2185,6 +2176,62 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
         }
     });
 });
+
+if (message.getFlag(MODULE_ID, "isResolutionSummary")) {
+    const undoData = message.getFlag(MODULE_ID, "undoData") || {};
+
+    if (!game.user.isGM) {
+        $html.find(".aer-undo-damage-btn").hide();
+    } else {
+        $html.find(".aer-undo-damage-btn").each((i, btn) => {
+            const tokenId = btn.dataset.tokenId;
+            if (undoData[tokenId]?.reverted) {
+                $(btn).addClass("aer-reverted").prop("disabled", true).attr("data-tooltip", "Damage Reverted");
+                $(btn).closest(".aer-receipt-main").find(".aer-receipt-text").css({ "text-decoration": "line-through", "opacity": "0.6" });
+            }
+        });
+
+        $html.find(".aer-undo-damage-btn").off("click").on("click", async (event) => {
+            event.preventDefault();
+            if (!game.user.isGM) return;
+
+            const $undoBtn = $(event.currentTarget);
+            if ($undoBtn.prop("disabled")) return;
+
+            const tokenId = event.currentTarget.dataset.tokenId;
+            const freshMsg = game.messages.get(message.id);
+            const entry = freshMsg?.getFlag(MODULE_ID, "undoData")?.[tokenId];
+            if (!entry || entry.reverted) return;
+
+            const token = canvas.tokens?.get(tokenId);
+            const actor = token?.actor;
+            if (!actor) return ui.notifications.warn("AoE Easy Resolve | Could not find token on the active scene to revert.");
+
+            $undoBtn.prop("disabled", true);
+
+            const hpUpdates = {};
+            if ((entry.hpDelta || 0) !== 0) {
+                const curHP = actor.system.attributes.hp?.value ?? 0;
+                const maxHP = actor.system.attributes.hp?.max ?? curHP;
+                hpUpdates["system.attributes.hp.value"] = Math.min(maxHP, Math.max(0, curHP - entry.hpDelta));
+            }
+            if ((entry.tempDelta || 0) !== 0) {
+                const curTemp = actor.system.attributes.hp?.temp ?? 0;
+                hpUpdates["system.attributes.hp.temp"] = Math.max(0, curTemp - entry.tempDelta);
+            }
+
+            try {
+                if (Object.keys(hpUpdates).length > 0) await actor.update(hpUpdates);
+                await freshMsg.update({ [`flags.${MODULE_ID}.undoData.${tokenId}.reverted`]: true });
+                ui.notifications.info(`AoE Easy Resolve | Reverted HP change for ${token.name}.`);
+            } catch (err) {
+                $undoBtn.prop("disabled", false);
+                console.error("AoE Easy Resolve | Failed to revert HP change:", err);
+            }
+        });
+    }
+    return;
+}
 
 const targetsFlag = message.getFlag(MODULE_ID, "targets");
 if (!targetsFlag) return; 
@@ -2730,20 +2777,25 @@ $html.find(".rescan-area-btn").off("click").on("click", async (event) => {
             continue;
         }
 
-        const negativeHealing = tDoc.actor?.system?.attributes?.hp?.negativeHealing || false;
+        const lifeState = getActorLifeState(tDoc.actor);
+        const negativeHealing = lifeState.isVoidHealing;
         let effectType = "standard";
+        let dmgTypeOverride = null;
 
-        if (isHealingTrait) {
-            if (isVitality) effectType = negativeHealing ? "damage" : "heal";
-            else if (isVoid) effectType = negativeHealing ? "heal" : "damage";
-            else effectType = negativeHealing ? "none" : "heal";
+        if (aoeData.hasMasteryToggle) {
+            if (lifeState.isConstruct) effectType = "none";
+            else dmgTypeOverride = negativeHealing ? "vitality" : "void";
+        } else if (isHealingTrait) {
+            if (isVitality) effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "damage" : "heal");
+            else if (isVoid) effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "heal" : "damage");
+            else effectType = lifeState.isLiving ? "heal" : "none";
         } else {
             if (isVitality) effectType = negativeHealing ? "damage" : "none";
-            else if (isVoid) effectType = negativeHealing ? "none" : "damage";
+            else if (isVoid) effectType = lifeState.isLiving ? "damage" : "none";
         }
 
         if (effectType === "standard" && aoeData.hazardDamage && aoeData.hazardDamage.includes("healing")) {
-            effectType = negativeHealing ? "none" : "heal";
+            effectType = lifeState.isLiving ? "heal" : "none";
         }
 
         const targetAlliance = tDoc.actor?.alliance;
@@ -2762,7 +2814,8 @@ $html.find(".rescan-area-btn").off("click").on("click", async (event) => {
             degreeOfSuccess: null,
             isHealing: effectType === "heal",
             isImmune: effectType === "none",
-            hasApplied: false
+            hasApplied: false,
+            ...(dmgTypeOverride ? { dmgTypeOverride } : {})
         };
     }
 
@@ -2835,20 +2888,25 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
         const tDoc = token.document || token;
         if (mergedTargets[tDoc.id]) continue; // Skip if already on the card
 
-        const negativeHealing = tDoc.actor?.system?.attributes?.hp?.negativeHealing || false;
+        const lifeState = getActorLifeState(tDoc.actor);
+        const negativeHealing = lifeState.isVoidHealing;
         let effectType = "standard";
+        let dmgTypeOverride = null;
 
-        if (isHealingTrait) {
-            if (isVitality) effectType = negativeHealing ? "damage" : "heal";
-            else if (isVoid) effectType = negativeHealing ? "heal" : "damage";
-            else effectType = negativeHealing ? "none" : "heal";
+        if (aoeData.hasMasteryToggle) {
+            if (lifeState.isConstruct) effectType = "none";
+            else dmgTypeOverride = negativeHealing ? "vitality" : "void";
+        } else if (isHealingTrait) {
+            if (isVitality) effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "damage" : "heal");
+            else if (isVoid) effectType = lifeState.isConstruct ? "none" : (negativeHealing ? "heal" : "damage");
+            else effectType = lifeState.isLiving ? "heal" : "none";
         } else {
             if (isVitality) effectType = negativeHealing ? "damage" : "none";
-            else if (isVoid) effectType = negativeHealing ? "none" : "damage";
+            else if (isVoid) effectType = lifeState.isLiving ? "damage" : "none";
         }
 
         if (effectType === "standard" && aoeData.hazardDamage && aoeData.hazardDamage.includes("healing")) {
-            effectType = negativeHealing ? "none" : "heal";
+            effectType = lifeState.isLiving ? "heal" : "none";
         }
 
         const targetAlliance = tDoc.actor?.alliance;
@@ -2867,7 +2925,8 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             degreeOfSuccess: null,
             isHealing: effectType === "heal",
             isImmune: effectType === "none",
-            hasApplied: false
+            hasApplied: false,
+            ...(dmgTypeOverride ? { dmgTypeOverride } : {})
         };
         addedCount++;
     }
@@ -2931,10 +2990,15 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             return; 
         }
         
+        const pf2eOriginItem = originItem?.documentName === "Item" ? originItem : null;
         const updateData = {};
         for (const {tokenId, token} of npcsToRoll) {
             const rollOptions = { event: event, createMessage: false, skipDialog: true };
             if (saveDC) rollOptions.dc = { value: saveDC };
+            if (pf2eOriginItem) {
+                rollOptions.item = pf2eOriginItem;
+                if (pf2eOriginItem.actor) rollOptions.origin = pf2eOriginItem.actor;
+            }
             if (extraRollOptions.length > 0) rollOptions.extraRollOptions = extraRollOptions;
             
             const rollResult = await token.actor.saves[saveType].roll(rollOptions);
@@ -2991,8 +3055,13 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
         
         const hasDamage = aoeData.hazardDamage || (originItem?.system?.damage && Object.keys(originItem.system.damage).length > 0);
 
+        const pf2eOriginItem = originItem?.documentName === "Item" ? originItem : null;
         const rollOptions = { event: event, createMessage: false, extraRollOptions: [] };
         if (saveDC) rollOptions.dc = { value: saveDC };
+        if (pf2eOriginItem) {
+            rollOptions.item = pf2eOriginItem;
+            if (pf2eOriginItem.actor) rollOptions.origin = pf2eOriginItem.actor;
+        }
         if (saveType === "reflex") {
             rollOptions.extraRollOptions.push("area-effect");
             if (hasDamage) rollOptions.extraRollOptions.push("damaging-effect");
@@ -3065,8 +3134,13 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
         
         const hasDamage = aoeData.hazardDamage || (originItem?.system?.damage && Object.keys(originItem.system.damage).length > 0);
 
+        const pf2eOriginItem = originItem?.documentName === "Item" ? originItem : null;
         const rollOptions = { event: event, createMessage: false };
         if (saveDC) rollOptions.dc = { value: saveDC };
+        if (pf2eOriginItem) {
+            rollOptions.item = pf2eOriginItem;
+            if (pf2eOriginItem.actor) rollOptions.origin = pf2eOriginItem.actor;
+        }
         
         let extraTraits = ["fortune"];
         if (saveType === "reflex") {
@@ -3292,6 +3366,10 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     if (!token || !token.actor) continue;
                     if (targetData.hasApplied) continue; 
 
+                    const preHP = token.actor.system.attributes.hp?.value ?? 0;
+                    const preTemp = token.actor.system.attributes.hp?.temp ?? 0;
+                    const receiptStartLen = window.aoeEasyResolveApplying.receipt.length;
+
                     window.aoeEasyResolveApplying.activeSaveNote = ""; 
                     window.aoeEasyResolveApplying.activeTokenId = tokenId;
 
@@ -3368,7 +3446,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                         }
                     }
 
-                    if (effectType === "standard" && pf2eDamageRoll && pf2eDamageRoll.instances?.some(i => i.type === "healing")) effectType = negativeHealing ? "none" : "heal";
+                    if (effectType === "standard" && pf2eDamageRoll && pf2eDamageRoll.instances?.some(i => i.type === "healing")) effectType = lifeState.isLiving ? "heal" : "none";
 
                     const targetAlliance = token.actor?.alliance;
                     const casterAlliance = originItem?.actor?.alliance || "party";
@@ -3460,7 +3538,8 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                         if (pf2eDamageRoll.instances) {
                                             for (const inst of pf2eDamageRoll.instances) {
                                                 const isPersistent = inst.persistent || inst.category === "persistent" || inst.options?.has?.("persistent") || inst.options?.includes?.("persistent");
-                                                const flavor = overrideType || inst.type || "untyped";
+                                                const rawType = inst.type || "untyped";
+                                                const flavor = (overrideType && ["void", "vitality", "negative", "positive", "untyped"].includes(rawType)) ? overrideType : rawType;
 
                                                 if (flavor === "vitality" && !lifeState.isVoidHealing) {
                                                     skippedImmuneInstance = true;
@@ -3571,6 +3650,16 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                         }
                     }
 
+                    const postHP = token.actor.system.attributes.hp?.value ?? preHP;
+                    const postTemp = token.actor.system.attributes.hp?.temp ?? preTemp;
+                    if (window.aoeEasyResolveApplying.receipt.length > receiptStartLen) {
+                        const targetEntry = window.aoeEasyResolveApplying.receipt[receiptStartLen];
+                        if (targetEntry && targetEntry.tokenId === tokenId) {
+                            targetEntry.hpDelta = postHP - preHP;
+                            targetEntry.tempDelta = postTemp - preTemp;
+                        }
+                    }
+
                     const saveContext = aoeData.isReactive ? "reactiveSave" : "save";
                     await executeEffectRules([token], saveContext, dos, originItem, message.actor);
                     
@@ -3595,7 +3684,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                 let headerExtra = "";
                 if (totalDmg !== undefined && totalDmg !== null) {
                     const baseTooltip = (aoeData.damageTooltip || "Base Damage Roll").replace(/"/g, '&quot;');
-                    headerExtra = `<div data-tooltip="${baseTooltip}" data-tooltip-direction="UP" style="margin-top: 4px; font-size: 1.1em; color: #ff6b6b; font-weight: bold; text-shadow: 1px 1px 2px black; cursor: help;">Base Roll: ${dmgBreakdown || totalDmg} <i class="fas fa-info-circle" style="font-size: 0.8em; color: #7a7971;"></i></div>`;
+                    headerExtra = `<div style="margin-top: 4px;"><span class="aer-receipt-base-roll" data-tooltip="${baseTooltip}" data-tooltip-direction="UP">Base Roll: ${dmgBreakdown || totalDmg} <i class="fas fa-info-circle" style="font-size: 0.85em; opacity: 0.8;"></i></span></div>`;
                 }
                 
                 let receiptHtml = `<div class="aoe-easy-resolve-card">
@@ -3637,7 +3726,9 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     const safeTooltip = forensicTooltip.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
                   let cleanContent = (entry.flavor || "") + " " + (entry.content || "");
                   
-                  cleanContent = cleanContent.replace(/<(button|a)[^>]*data-action=["']?revert-(damage|healing)["']?[^>]*>[\s\S]*?<\/\1>/gi, "");
+                  cleanContent = cleanContent.replace(/<button\b[^>]*>[\s\S]*?<\/button>/gi, "");
+                  cleanContent = cleanContent.replace(/<a\b[^>]*data-action=["']?revert-(damage|healing)["']?[^>]*>[\s\S]*?<\/a>/gi, "");
+                  cleanContent = cleanContent.replace(/<i\b[^>]*class=["'][^"']*(?:info-circle|circle-info|iwr)[^"']*["'][^>]*>\s*<\/i>/gi, "");
                   cleanContent = cleanContent.replace(/<span class=["']?transparent["']?[\s\S]*?<\/span>/gi, "");
                   cleanContent = cleanContent.replace(/<span class=["']?statement["']?[\s\S]*?<\/span>/gi, "");
                   
@@ -3649,10 +3740,16 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                   
                   cleanContent = cleanContent.trim();
 
+                  const hasUndoableDelta = (entry.hpDelta || 0) !== 0 || (entry.tempDelta || 0) !== 0;
+                  const undoBtnHtml = hasUndoableDelta
+                      ? `<button type="button" class="aer-undo-damage-btn" data-token-id="${entry.tokenId}" data-tooltip="Undo Applied Damage / Healing"><i class="fas fa-undo"></i></button>`
+                      : "";
+
                   const finalContent = `
                   <div class="aer-receipt-wrapper">
                       <div class="aer-receipt-main">
                           <span class="aer-receipt-text">${cleanContent}</span>
+                          ${undoBtnHtml}
                           <i class="fas fa-info-circle aer-info-icon" data-tooltip="${safeTooltip}" data-tooltip-direction="LEFT" style="color: var(--aer-border); cursor: help; flex-shrink: 0;"></i>
                       </div>
                       ${entry.appliedConditions && entry.appliedConditions.length > 0 ? `<div class="aer-receipt-chips">${entry.appliedConditions.join("")}</div>` : ""}
@@ -3681,6 +3778,17 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     };
                 });
 
+                const undoData = {};
+                for (const entry of receiptList) {
+                    if ((entry.hpDelta || 0) !== 0 || (entry.tempDelta || 0) !== 0) {
+                        undoData[entry.tokenId] = {
+                            hpDelta: entry.hpDelta || 0,
+                            tempDelta: entry.tempDelta || 0,
+                            reverted: false
+                        };
+                    }
+                }
+
                 await ChatMessage.create({
                     speaker: ChatMessage.getSpeaker(),
                     content: receiptHtml,
@@ -3689,7 +3797,8 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                             isResolutionSummary: true,
                             actionName: title,
                             origin: originItem ? originItem.uuid : null,
-                            parsedResults: parserData
+                            parsedResults: parserData,
+                            undoData: undoData
                         }
                     }
                 });
@@ -4280,6 +4389,7 @@ const enableNativeMastery = !isThrallHandled && hasMasteryOfLifeAndDeath(cfg.ori
             isBasicSave: cfg.isBasicSave,
             targets: payload.targets,
             hazardDamage: cfg.hazardDamage || null,
+            hazardDuration: cfg.hazardDuration || null,
             isReactive: false,
             originMessageId: cfg.originMessageId,
             castLevel: cfg.castLevel || 1
@@ -4388,7 +4498,7 @@ const executeShapeProcessing = async (doc) => {
                 hazardDamage: cache.hazardDamage || null,
                 hazardDuration: cache.hazardDuration || null,
                 originMessageId: cache.originMessageId,
-                castLevel: cache.castLevel || 1
+                castLevel: cache.castLevel || doc.flags?.pf2e?.origin?.castLevel || originItem?.system?.level?.value || 1
             });
 
             if (canvas.activeLayer.name !== "TokenLayer") canvas.tokens.activate();
@@ -4434,32 +4544,45 @@ Hooks.on("createRegion", (region) => {
 });
 
 // --- AUTO-JANITOR: COMBAT DURATION CLEANUP ---
+// --- AUTO-JANITOR: COMBAT DURATION CLEANUP ---
 Hooks.on("updateCombat", async (combat, changed, options, userId) => {
     if (!game.user.isGM) return;
+    if (game.users.activeGM && game.user.id !== game.users.activeGM.id) return;
+    if (!("round" in changed) && !("turn" in changed)) return;
 
-    console.log(`AoE Easy Resolve | Janitor woke up for Combat Round ${combat.round}, Turn ${combat.turn}`);
+    const targetScene = combat.scene || canvas.scene;
+    if (!targetScene) return;
 
-    const aoeRegions = canvas.scene.regions.filter(r => r.getFlag(MODULE_ID, "isAoERegion") && r.getFlag(MODULE_ID, "duration"));
-    if (aoeRegions.length > 0) console.log(`AoE Easy Resolve | Janitor found ${aoeRegions.length} timed Regions.`);
+    const aoeRegions = targetScene.regions.filter(r => r.getFlag(MODULE_ID, "isAoERegion") && r.getFlag(MODULE_ID, "duration"));
+    if (aoeRegions.length === 0) return;
+
+    const currentTurn = combat.turn ?? 0;
 
     for (let region of aoeRegions) {
         const duration = parseInt(region.getFlag(MODULE_ID, "duration"));
         if (isNaN(duration)) continue;
 
         let spawnRound = region.getFlag(MODULE_ID, "spawnRound");
+        let spawnTurn = region.getFlag(MODULE_ID, "spawnTurn");
+
         if (spawnRound === undefined) {
-            console.log(`AoE Easy Resolve | Stamping Region "${region.name}" with Spawn Round ${combat.round}`);
-            await region.setFlag(MODULE_ID, "spawnRound", combat.round);
-            continue; 
+            await region.update({
+                [`flags.${MODULE_ID}.spawnRound`]: combat.round,
+                [`flags.${MODULE_ID}.spawnTurn`]: currentTurn
+            });
+            continue;
         }
 
-        console.log(`AoE Easy Resolve | Region "${region.name}" - Spawned: Round ${spawnRound}, Current: Round ${combat.round}, Limit: ${duration}`);
-        
-        if (combat.round - spawnRound >= duration) {
+        const roundsElapsed = combat.round - spawnRound;
+        const isExpired = roundsElapsed > duration || (roundsElapsed === duration && currentTurn >= (spawnTurn ?? 0));
+
+        if (isExpired) {
             console.log(`AoE Easy Resolve | Duration expired! Sweeping region "${region.name}" off the board.`);
             try {
                 await region.delete();
-            } catch(e) { console.error("AoE Easy Resolve | Failed to delete region", e); }
+            } catch (e) {
+                console.error("AoE Easy Resolve | Failed to delete region", e);
+            }
         }
     }
 });
