@@ -1268,7 +1268,18 @@ function buildRollTooltip(actor, saveType, rollResult, d20, modifier) {
     }
     return fallback;
 }
-
+function resolveCastRank(item, msg = null) {
+    const origin = msg ? getSystemFlags(msg).origin : null;
+    const fromMsg = parseInt(origin?.castRank ?? origin?.castLevel, 10);
+    if (Number.isFinite(fromMsg) && fromMsg > 0) return fromMsg;
+    if (item?.rank) return item.rank;
+    const baseRank = item?.system?.level?.value || 1;
+    const traits = item?.system?.traits?.value || [];
+    if (traits.includes("focus") && item?.actor?.level) {
+        return Math.max(baseRank, Math.ceil(item.actor.level / 2));
+    }
+    return baseRank;
+}
 function getSystemSaveDC(item, dcType, customDC) {
     if (!item || !item.actor) return parseInt(customDC) || null;
     const actor = item.actor;
@@ -1716,7 +1727,7 @@ async function generateReactiveSaveCard(tokenDoc, originItem, regionDoc, customH
                 targets: targetsData, 
                 hazardDamage: resolvedHazardDamage,
                 isReactive: true, 
-                castLevel: originItem?.system?.level?.value || 1
+                castLevel: resolveCastRank(originItem)
             }
         }
     });
@@ -3019,7 +3030,7 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
                     dc: finalDC, type: finalType,
                     hazardDuration: flags.hazardDuration || null,
                     originMessageId: message.id,
-                    castLevel: message.flags?.pf2e?.origin?.castLevel || item?.system?.level?.value || 1
+                    castLevel: resolveCastRank(item, message)
                 };
             };
 
@@ -3061,7 +3072,7 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
             $html.find(".er-draw-rect-btn").off("click").on("click", async (ev) => {
                 ev.preventDefault();
                 prepCache();
-                const castLevel = message.flags?.pf2e?.origin?.castLevel || item?.system?.level?.value || 1;
+                const castLevel = resolveCastRank(item, message);
                 startTacticalStampMode(item, flags, castLevel);
             });
 
@@ -3102,7 +3113,7 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
                         hazardDamage: flags.hazardDamage || null,
                         hazardDuration: flags.hazardDuration || null,
                         originMessageId: message.id,
-                        castLevel: message.flags?.pf2e?.origin?.castLevel || item?.system?.level?.value || 1,
+                        castLevel: resolveCastRank(item, message),
                         preselectedTargets: targets
                     });
                     
@@ -3141,7 +3152,7 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
             type: finalType, 
             hazardDuration: aoeFlags.hazardDuration || null, 
             originMessageId: message.id,
-            castLevel: message.flags?.pf2e?.origin?.castLevel || item?.system?.level?.value || 1
+            castLevel: resolveCastRank(item, message)
         };
     });
 
@@ -3532,12 +3543,19 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
             window.aoeEasyResolveDamageRollData = null;
 
             let directRoll = null;
+            let nativeDialogClosed = false;
             try {
+                const castRank = parseInt(aoeData.castLevel, 10);
                 const rollOptions = { event: event };
-                if (aoeData.castLevel) rollOptions.spellLevel = parseInt(aoeData.castLevel, 10);
+                if (castRank) rollOptions.spellLevel = castRank;
 
                 if (typeof originItem.rollDamage === "function") {
-                    await originItem.rollDamage(rollOptions);
+                    let rollItem = originItem;
+                    if (castRank && typeof originItem.loadVariant === "function" && originItem.rank !== castRank) {
+                        rollItem = (await originItem.loadVariant({ castRank })) || originItem;
+                    }
+                    await rollItem.rollDamage(rollOptions);
+                    nativeDialogClosed = true;
                 } else {
                     const actions = originItem.actor?.system?.actions || [];
                     const matching = actions.filter(a => a.item?.id === originItem.id);
@@ -3590,7 +3608,9 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
             }
 
             if (!dRoll) {
-                ui.notifications.error("AoE Easy Resolve | Could not roll or intercept damage for this item.");
+                if (!nativeDialogClosed) {
+                    ui.notifications.error("AoE Easy Resolve | Could not roll or intercept damage for this item.");
+                }
                 return;
             }
         } else {
@@ -5714,7 +5734,7 @@ const executeShapeProcessing = async (doc) => {
                         type: finalType,
                         hazardDuration: aoeFlags.hazardDuration || null,
                         originMessageId: docSysFlags.messageId || null,
-                        castLevel: docSysFlags.origin?.castLevel || originItem.system?.level?.value || 1
+                        castLevel: docSysFlags.origin?.castRank || docSysFlags.origin?.castLevel || resolveCastRank(originItem)
                     };
                 }
             }
@@ -5769,7 +5789,7 @@ const executeShapeProcessing = async (doc) => {
                 hazardDamage: cache.hazardDamage || null,
                 hazardDuration: cache.hazardDuration || null,
                 originMessageId: cache.originMessageId,
-                castLevel: cache.castLevel || doc.flags?.pf2e?.origin?.castLevel || originItem?.system?.level?.value || 1
+                castLevel: cache.castLevel || docSysFlags.origin?.castRank || docSysFlags.origin?.castLevel || resolveCastRank(originItem)
             });
 
             if (canvas.activeLayer.name !== "TokenLayer") canvas.tokens.activate();
