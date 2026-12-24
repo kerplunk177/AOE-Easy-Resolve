@@ -1,6 +1,10 @@
 console.log("AoE Easy Resolve | Script loaded successfully.");
 const MODULE_ID = "aoe-easy-resolve";
 
+function getSystemFlags(doc) {
+    return doc?.flags?.[game.system.id] || doc?.flags?.pf2e || doc?.flags?.sf2e || {};
+}
+
 window.aoeEasyResolveCache = null;
 window.aoeEasyResolveQueue = Promise.resolve();
 window.aoeEasyResolveDebounce = {};
@@ -182,7 +186,7 @@ function startTacticalStampMode(originDoc, flags, castLevel = 1) {
                 highlightMode: "coverage",
                 shapes: shapes,
                 elevation: { bottom: -1000, top: 1000 },
-                flags: { pf2e: { origin: { uuid: originDoc?.uuid, castLevel: castLevel } } }
+                flags: { [game.system.id]: { origin: { uuid: originDoc?.uuid, castLevel: castLevel } } }
             }]);
         } else {
             ui.notifications.warn("AoE Easy Resolve | Stamping cancelled (no squares placed).");
@@ -250,7 +254,572 @@ function startTacticalStampMode(originDoc, flags, castLevel = 1) {
         canvas.app.stage.on('pointermove', onStampMove);
     }, 100);
 }
+// --- AGENT / JEEVES CONFIGURATION BRIDGE ---
+const AER_AGENT_ALIASES = {
+    templateType: {
+        burst: "circle", circle: "circle", sphere: "circle", radius: "circle",
+        cone: "cone",
+        line: "ray", ray: "ray",
+        emanation: "emanation", aura: "emanation"
+    },
+    saveType: {
+        fort: "fortitude", fortitude: "fortitude",
+        ref: "reflex", reflex: "reflex",
+        will: "will"
+    },
+    dcType: {
+        custom: "custom", static: "custom", fixed: "custom",
+        highest: "highest", best: "highest",
+        class: "class", classdc: "class", "class-dc": "class",
+        spell: "spell", spelldc: "spell", "spell-dc": "spell"
+    },
+    scaleMode: {
+        none: "none",
+        spellrank: "spellRank", "spell-rank": "spellRank", rank: "spellRank",
+        cantrip: "cantrip",
+        actorlevel: "actorLevel", "actor-level": "actorLevel", level: "actorLevel"
+    },
+    terrainEffect: {
+        none: "none", normal: "none",
+        difficult: "difficult", "difficult-terrain": "difficult",
+        greater: "greater", "greater-difficult": "greater", "greater-difficult-terrain": "greater"
+    },
+    baseEffect: {
+        standard: "standard", damage: "standard", normal: "standard",
+        heal: "heal", healing: "heal",
+        immune: "immune", none: "immune", ignore: "immune"
+    },
+    ruleContext: {
+        attack: "attack", strike: "attack",
+        save: "save", savingthrow: "save", "saving-throw": "save",
+        reactivesave: "reactiveSave", "reactive-save": "reactiveSave",
+        tokenenter: "tokenEnter", enter: "tokenEnter",
+        tokenexit: "tokenExit", exit: "tokenExit",
+        tokenmove: "tokenMove", move: "tokenMove",
+        turnstart: "turnStart", startofturn: "turnStart", "turn-start": "turnStart",
+        turnend: "turnEnd", endofturn: "turnEnd", "turn-end": "turnEnd"
+    },
+    ruleOutcome: {
+        always: "always", any: "always",
+        criticalsuccess: "criticalSuccess", critsuccess: "criticalSuccess", cs: "criticalSuccess", "critical-success": "criticalSuccess",
+        success: "success", pass: "success", hit: "success", s: "success",
+        successorbetter: "successOrBetter", "success-or-better": "successOrBetter",
+        successorworse: "successOrWorse", "success-or-worse": "successOrWorse", "not-critical-success": "successOrWorse",
+        failure: "failure", fail: "failure", miss: "failure", f: "failure",
+        failorworse: "failOrWorse", failureorworse: "failOrWorse", "fail-or-worse": "failOrWorse", "failure-or-worse": "failOrWorse",
+        criticalfailure: "criticalFailure", critfail: "criticalFailure", cf: "criticalFailure", "critical-failure": "criticalFailure"
+    },
+    alliance: {
+        all: "all", everyone: "all", any: "all",
+        enemy: "enemy", enemies: "enemy", foe: "enemy", foes: "enemy",
+        ally: "ally", allies: "ally", friendly: "ally"
+    },
+    condition: {
+        suppressing: "suppressed", suppress: "suppressed",
+        "flat-footed": "off-guard", flatfooted: "off-guard", offguard: "off-guard",
+        blind: "blinded", deaf: "deafened", dazzle: "dazzled",
+        frighten: "frightened", shaken: "frightened",
+        sicken: "sickened", slow: "slowed", stun: "stunned",
+        grab: "grabbed", restrain: "restrained", immobilize: "immobilized",
+        enfeeble: "enfeebled", paralyze: "paralyzed", flee: "fleeing",
+        fascinate: "fascinated", clumsy: "clumsy", prone: "prone"
+    }
+};
 
+function getSystemConditionManager() {
+    return game[game.system.id]?.ConditionManager || game.pf2e?.ConditionManager || null;
+}
+
+function getSystemDamageTypeKeys() {
+    const sysCfg = CONFIG[game.system.id.toUpperCase()] || CONFIG.PF2E || {};
+    return Object.keys(sysCfg.damageTypes || {});
+}
+
+function normalizeEnum(map, val, fallback = null) {
+    if (val === undefined || val === null || val === "") return fallback;
+    const key = String(val).trim().toLowerCase().replace(/\s+/g, "");
+    return map[key] || map[String(val).trim().toLowerCase()] || fallback;
+}
+
+async function resolveAgentDocument(docOrUuid) {
+    if (!docOrUuid) return null;
+    if (typeof docOrUuid === "string") {
+        try { return await fromUuid(docOrUuid); } catch (e) { return null; }
+    }
+    return docOrUuid;
+}
+
+function canAgentConfigure(doc) {
+    if (!doc) return { allowed: false, reason: "Document not found." };
+    const allowedDocTypes = ["Item", "Macro"];
+    if (!allowedDocTypes.includes(doc.documentName)) {
+        return { allowed: false, reason: `Unsupported document type "${doc.documentName}". Expected Item or Macro.` };
+    }
+    if (doc.documentName === "Item" && !["spell", "feat", "action", "consumable", "weapon", "equipment", "melee"].includes(doc.type)) {
+        return { allowed: false, reason: `Item type "${doc.type}" is not supported by AoE Easy Resolve.` };
+    }
+    if (game.user.isGM) return { allowed: true };
+
+    const allowPlayers = game.settings.get(MODULE_ID, "allowPlayerAgentConfig");
+    if (!allowPlayers) {
+        return { allowed: false, reason: "AI AoE configuration is currently restricted to the GM." };
+    }
+    if (doc.documentName !== "Item" || !doc.actor || !doc.isOwner) {
+        return { allowed: false, reason: "Players may only configure owned items on their own actors." };
+    }
+    return { allowed: true };
+}
+
+async function resolveConditionReference(rawInput) {
+    if (!rawInput || !String(rawInput).trim()) return { value: "", valid: true, warning: null };
+    let clean = String(rawInput).trim();
+    const uuidMatch = clean.match(/@UUID\[(.*?)\]/);
+    if (uuidMatch) clean = uuidMatch[1];
+    if (clean.includes("{")) clean = clean.split("{")[0];
+
+    if (clean.includes(".")) {
+        try {
+            const doc = await fromUuid(clean);
+            if (doc) return { value: clean, valid: true, name: doc.name, warning: null };
+        } catch (e) {}
+        return { value: clean, valid: false, warning: `Compendium/World UUID "${clean}" could not be resolved.` };
+    }
+
+    const lowered = clean.toLowerCase().replace(/\s+/g, "-");
+    const mapped = AER_AGENT_ALIASES.condition[lowered] || lowered;
+    const cm = getSystemConditionManager();
+    if (cm?.getCondition) {
+        const cond = cm.getCondition(mapped);
+        if (cond) return { value: mapped, valid: true, name: cond.name, warning: mapped !== lowered ? `Normalized condition "${rawInput}" to "${mapped}".` : null };
+    }
+    return { value: mapped, valid: false, warning: `Condition slug "${mapped}" was not found in ConditionManager. Verify spelling or pass a full Compendium UUID.` };
+}
+
+function getAgentSchema() {
+    const cm = getSystemConditionManager();
+    const conditionSlugs = cm?.conditionsSlugs
+        ? Array.from(cm.conditionsSlugs).sort()
+        : ["blinded", "clumsy", "dazzled", "deafened", "enfeebled", "fascinated", "fleeing", "frightened", "grabbed", "immobilized", "off-guard", "paralyzed", "prone", "restrained", "sickened", "slowed", "stunned", "suppressed"];
+
+    return {
+        module: MODULE_ID,
+        system: game.system.id,
+        notes: [
+            "Call inspectItem(itemUuid) first to see native stats, current flags, and diagnostics.",
+            "Call configureItem(itemUuid, patch, { dryRun: true }) to validate and generate a diff preview before applying.",
+            "Prefer addRules / removeRules over replaceRules so existing user rules are preserved.",
+            "AI-authored rules are stored with isWizardRule: false so saving the Wizard UI never overwrites them."
+        ],
+        fields: {
+            provideTemplate: "boolean - Show a template placement button on chat cards (mutually exclusive with enableMultiTarget / tacticalDrawing).",
+            templateType: { type: "enum", values: ["circle", "cone", "ray", "emanation"], aliases: { burst: "circle", line: "ray" } },
+            templateDistance: "number (feet, e.g. 15, 20, 30).",
+            enableMultiTarget: "boolean - Resolve directly against manually targeted tokens instead of a template.",
+            tacticalDrawing: "boolean - Use grid-square stamping / freehand polygon regions.",
+            tacticalBlocks: "number | '' - Max grid squares for tactical stamping (blank = unlimited).",
+            excludeCaster: "boolean - Exclude the caster token from emanations/auras.",
+            zoneHeight: "number | '' - Vertical height ceiling in feet (blank = infinite).",
+            useCustomColor: "boolean",
+            customColor: "string - Hex color like '#ff5500'.",
+            useOverride: "boolean - Override system saving throw (required for weapons/actions with no native save statistic).",
+            isBasicSave: "boolean - True for standard basic save multipliers (0 / 0.5 / 1 / 2).",
+            saveType: { type: "enum", values: ["fortitude", "reflex", "will"] },
+            dcType: { type: "enum", values: ["custom", "highest", "class", "spell"] },
+            saveDC: "number | '' - Used when dcType is 'custom'.",
+            multipliers: "{ criticalSuccess, success, failure, criticalFailure } - Numeric strings like '0', '0.5', '1', '2'.",
+            useCustomDamage: "boolean - Override native item damage with baseDamage / damageParts.",
+            baseDamage: "string - PF2e/SF2e damage formula, e.g. '2d6[fire] + 1d6[piercing]'.",
+            damageParts: "Array<{ dice: number|string, die: 'd4'|'d6'|'d8'|'d10'|'d12', type: string }> - Optional structured dice list; syncs baseDamage.",
+            scaleDamage: "string - Bonus dice per scaling step, e.g. '1d6'.",
+            scaleMode: { type: "enum", values: ["none", "spellRank", "cantrip", "actorLevel"] },
+            isAreaDamage: "boolean - Force area-damage/area-effect roll options (triggers swarm weaknesses).",
+            hazardDuration: "number | '' - Auto-delete region after N combat rounds (blank = instant/infinite).",
+            terrainEffect: { type: "enum", values: ["none", "difficult", "greater"] },
+            enemyBaseEffect: { type: "enum", values: ["standard", "heal", "immune"] },
+            allyBaseEffect: { type: "enum", values: ["standard", "heal", "immune"] },
+            ignoreAoE: "boolean - Completely disable AoE Easy Resolve on this item."
+        },
+        ruleOperations: {
+            addRules: "Array<Rule> - Appends rules (deduplicates/updates matching context+outcome+conditionUuid+alliance+trait).",
+            removeRules: "Array<{ index?: number, context?: string, outcome?: string, conditionUuid?: string }>",
+            replaceRules: "Array<Rule> - Replaces all manual rules (use only when explicitly resetting rules)."
+        },
+        ruleSchema: {
+            context: ["save", "reactiveSave", "attack", "tokenEnter", "tokenExit", "tokenMove", "turnStart", "turnEnd"],
+            outcome: ["always", "criticalSuccess", "success", "successOrBetter", "successOrWorse", "failure", "failOrWorse", "criticalFailure"],
+            alliance: ["all", "enemy", "ally"],
+            trait: "string - Optional comma-separated target traits (e.g. 'undead, plant').",
+            conditionUuid: "string - Condition slug (e.g. 'suppressed', 'off-guard', 'frightened') or Compendium UUID.",
+            conditionValue: "number | '' - Badge value for valued conditions (e.g. Frightened 2).",
+            conditionDuration: "number | '' - Duration in rounds (wraps condition in a timed Effect item).",
+            damageFormula: "string - Optional bonus damage formula.",
+            damageType: "string - Optional damage type for bonus damage.",
+            removeOnExit: "boolean - Remove condition when token leaves Region.",
+            promptSave: "boolean - Trigger a reactive save card on Region event."
+        },
+        damageTypes: getSystemDamageTypeKeys(),
+        conditionSlugs
+    };
+}
+
+async function inspectItemForAgent(docOrUuid) {
+    const doc = await resolveAgentDocument(docOrUuid);
+    if (!doc) return { ok: false, error: `Could not resolve document "${docOrUuid}".` };
+
+    const perm = canAgentConfigure(doc);
+    const flags = foundry.utils.deepClone(doc.flags?.[MODULE_ID] || {});
+    const rawRules = Array.isArray(flags.rules) ? flags.rules : Object.values(flags.rules || {});
+    const traits = doc.system?.traits?.value || [];
+    const nativeSave = doc.system?.defense?.save || null;
+    const nativeDamage = doc.system?.damage || null;
+
+    const actions = doc.actor?.system?.actions || [];
+    const matchingActions = actions.filter(a => a.item?.id === doc.id);
+    const areaActions = [];
+    for (const a of matchingActions) {
+        if (["area-fire", "auto-fire"].includes(a.type)) areaActions.push(a.type);
+        for (const alt of (a.altUsages || [])) {
+            if (["area-fire", "auto-fire"].includes(alt.type)) areaActions.push(alt.type);
+        }
+    }
+
+    const hasAreaTrait = traits.some(t => /^(area|automatic|burst|cone|line|splash)/i.test(t)) || areaActions.length > 0;
+    const diagnostics = [];
+
+    if (flags.ignoreAoE) {
+        diagnostics.push("AoE Easy Resolve is explicitly disabled on this item (ignoreAoE: true).");
+    }
+    if (hasAreaTrait && !nativeSave?.statistic && !flags.useOverride) {
+        diagnostics.push("Item has Area/Auto-Fire traits or actions but no native save statistic; without useOverride: true (e.g. Reflex vs Class DC), the card will render as 'No Saving Throw'.");
+    }
+    if (hasAreaTrait && !flags.isAreaDamage && flags.enableMultiTarget) {
+        diagnostics.push("Multi-Target mode is enabled on an Area weapon without isAreaDamage: true; swarms may not trigger area weakness.");
+    }
+    if (flags.useOverride && flags.dcType === "custom" && !flags.saveDC) {
+        diagnostics.push("useOverride is true with dcType 'custom', but saveDC is blank.");
+    }
+    if (flags.useCustomDamage && !flags.baseDamage && !(flags.damageParts?.length > 0)) {
+        diagnostics.push("useCustomDamage is true, but no baseDamage or damageParts are defined.");
+    }
+    for (let i = 0; i < rawRules.length; i++) {
+        const r = rawRules[i];
+        if (r.conditionUuid) {
+            const check = await resolveConditionReference(r.conditionUuid);
+            if (!check.valid) diagnostics.push(`Rule #${i}: ${check.warning}`);
+        }
+    }
+
+    return {
+        ok: true,
+        canModify: perm.allowed,
+        permissionReason: perm.reason || null,
+        document: {
+            uuid: doc.uuid,
+            id: doc.id,
+            documentName: doc.documentName,
+            type: doc.type,
+            name: doc.name,
+            actorUuid: doc.actor?.uuid || null,
+            actorName: doc.actor?.name || null,
+            traits,
+            areaActions: [...new Set(areaActions)],
+            hasNativeSave: !!nativeSave?.statistic,
+            nativeSave: nativeSave ? {
+                statistic: nativeSave.statistic || null,
+                basic: !!nativeSave.basic,
+                dc: nativeSave.dc?.value ?? null
+            } : null,
+            hasNativeDamage: !!(nativeDamage && Object.keys(nativeDamage).length > 0)
+        },
+        currentConfig: {
+            ...flags,
+            rules: rawRules
+        },
+        diagnostics
+    };
+}
+
+async function normalizeAgentRule(rawRule, warnings) {
+    const context = normalizeEnum(AER_AGENT_ALIASES.ruleContext, rawRule.context, "save");
+    const outcome = normalizeEnum(AER_AGENT_ALIASES.ruleOutcome, rawRule.outcome, "failure");
+    const alliance = normalizeEnum(AER_AGENT_ALIASES.alliance, rawRule.alliance, "all");
+
+    const condCheck = await resolveConditionReference(rawRule.conditionUuid ?? rawRule.condition ?? rawRule.slug ?? "");
+    if (condCheck.warning) warnings.push(condCheck.warning);
+
+    const dmgTypeRaw = rawRule.damageType ? String(rawRule.damageType).trim().toLowerCase() : "";
+    const validDmgTypes = getSystemDamageTypeKeys();
+    if (dmgTypeRaw && validDmgTypes.length > 0 && !validDmgTypes.includes(dmgTypeRaw)) {
+        warnings.push(`Damage type "${dmgTypeRaw}" is not in system damageTypes.`);
+    }
+
+    return {
+        context,
+        outcome,
+        alliance,
+        trait: rawRule.trait ? String(rawRule.trait).trim() : "",
+        conditionUuid: condCheck.value,
+        conditionValue: rawRule.conditionValue !== undefined && rawRule.conditionValue !== null && rawRule.conditionValue !== "" ? Number(rawRule.conditionValue) : "",
+        conditionDuration: rawRule.conditionDuration !== undefined && rawRule.conditionDuration !== null && rawRule.conditionDuration !== "" ? Number(rawRule.conditionDuration) : "",
+        damageFormula: rawRule.damageFormula ? String(rawRule.damageFormula).trim() : "",
+        damageType: dmgTypeRaw,
+        removeOnExit: !!rawRule.removeOnExit,
+        promptSave: !!rawRule.promptSave,
+        isWizardRule: false
+    };
+}
+
+async function configureItemViaAgent(docOrUuid, patch = {}, { dryRun = true } = {}) {
+    const doc = await resolveAgentDocument(docOrUuid);
+    const perm = canAgentConfigure(doc);
+    if (!perm.allowed) return { ok: false, errors: [perm.reason] };
+    if (!patch || typeof patch !== "object") return { ok: false, errors: ["Patch must be a plain object."] };
+
+    const warnings = [];
+    const errors = [];
+    const existing = foundry.utils.deepClone(doc.flags?.[MODULE_ID] || {});
+    const next = foundry.utils.deepClone(existing);
+
+    const existingRules = Array.isArray(existing.rules) ? foundry.utils.deepClone(existing.rules) : Object.values(foundry.utils.deepClone(existing.rules || {}));
+    const wizardRules = existingRules.filter(r => r.isWizardRule);
+    let manualRules = existingRules.filter(r => !r.isWizardRule);
+
+    // 1. Targeting mode (enforce mutual exclusivity when explicitly turned on)
+    if ("provideTemplate" in patch) {
+        next.provideTemplate = !!patch.provideTemplate;
+        if (next.provideTemplate) { next.enableMultiTarget = false; next.tacticalDrawing = false; }
+    }
+    if ("enableMultiTarget" in patch) {
+        next.enableMultiTarget = !!patch.enableMultiTarget;
+        if (next.enableMultiTarget) { next.provideTemplate = false; next.tacticalDrawing = false; }
+    }
+    if ("tacticalDrawing" in patch) {
+        next.tacticalDrawing = !!patch.tacticalDrawing;
+        if (next.tacticalDrawing) { next.provideTemplate = false; next.enableMultiTarget = false; }
+    }
+    if ("templateType" in patch) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.templateType, patch.templateType);
+        if (!mapped) errors.push(`Invalid templateType "${patch.templateType}".`);
+        else {
+            next.templateType = mapped;
+            if (!("provideTemplate" in patch) && !next.provideTemplate) next.provideTemplate = true;
+        }
+    }
+    if ("templateDistance" in patch) {
+        const dist = Number(patch.templateDistance);
+        if (isNaN(dist) || dist <= 0) errors.push(`Invalid templateDistance "${patch.templateDistance}".`);
+        else next.templateDistance = dist;
+    }
+    if ("tacticalBlocks" in patch) next.tacticalBlocks = patch.tacticalBlocks === "" || patch.tacticalBlocks === null ? "" : Number(patch.tacticalBlocks);
+    if ("excludeCaster" in patch) next.excludeCaster = !!patch.excludeCaster;
+    if ("zoneHeight" in patch) next.zoneHeight = patch.zoneHeight === "" || patch.zoneHeight === null ? "" : Number(patch.zoneHeight);
+    if ("useCustomColor" in patch) next.useCustomColor = !!patch.useCustomColor;
+    if ("customColor" in patch) {
+        next.customColor = String(patch.customColor);
+        if (!("useCustomColor" in patch)) next.useCustomColor = true;
+    }
+
+    // 2. Saving throw & multipliers
+    if ("useOverride" in patch) next.useOverride = !!patch.useOverride;
+    if ("isBasicSave" in patch) next.isBasicSave = !!patch.isBasicSave;
+    if ("saveType" in patch) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.saveType, patch.saveType);
+        if (!mapped) errors.push(`Invalid saveType "${patch.saveType}".`);
+        else {
+            next.saveType = mapped;
+            if (!("useOverride" in patch)) next.useOverride = true;
+        }
+    }
+    if ("dcType" in patch) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.dcType, patch.dcType);
+        if (!mapped) errors.push(`Invalid dcType "${patch.dcType}".`);
+        else {
+            next.dcType = mapped;
+            if (!("useOverride" in patch)) next.useOverride = true;
+        }
+    }
+    if ("saveDC" in patch) {
+        next.saveDC = patch.saveDC === "" || patch.saveDC === null ? "" : Number(patch.saveDC);
+        if (next.saveDC !== "" && !("dcType" in patch) && !next.dcType) next.dcType = "custom";
+        if (next.saveDC !== "" && !("useOverride" in patch)) next.useOverride = true;
+    }
+    if (patch.multipliers && typeof patch.multipliers === "object") {
+        next.multipliers = {
+            criticalSuccess: "0", success: "0.5", failure: "1", criticalFailure: "2",
+            ...(next.multipliers || {})
+        };
+        for (const k of ["criticalSuccess", "success", "failure", "criticalFailure"]) {
+            if (k in patch.multipliers) next.multipliers[k] = String(patch.multipliers[k]);
+        }
+    }
+
+    // 3. Damage overrides
+    if ("useCustomDamage" in patch) next.useCustomDamage = !!patch.useCustomDamage;
+    if ("isAreaDamage" in patch) next.isAreaDamage = !!patch.isAreaDamage;
+    if (Array.isArray(patch.damageParts)) {
+        const validDice = ["d4", "d6", "d8", "d10", "d12"];
+        next.damageParts = patch.damageParts.map(p => ({
+            dice: p.dice !== undefined ? String(p.dice) : "",
+            die: validDice.includes(p.die) ? p.die : "d6",
+            type: p.type ? String(p.type).toLowerCase() : ""
+        }));
+        next.baseDamage = next.damageParts
+            .filter(p => p.dice && p.die)
+            .map(p => `${p.dice}${p.die}${p.type ? `[${p.type}]` : ""}`)
+            .join(" + ");
+        if (!("useCustomDamage" in patch) && next.baseDamage) next.useCustomDamage = true;
+    }
+    if ("baseDamage" in patch) {
+        next.baseDamage = String(patch.baseDamage || "").trim();
+        if (!("useCustomDamage" in patch) && next.baseDamage) next.useCustomDamage = true;
+    }
+    if ("scaleDamage" in patch) next.scaleDamage = String(patch.scaleDamage || "").trim();
+    if ("scaleMode" in patch) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.scaleMode, patch.scaleMode);
+        if (!mapped) errors.push(`Invalid scaleMode "${patch.scaleMode}".`);
+        else next.scaleMode = mapped;
+    }
+
+    // 4. Environment, alliance & disable switch
+    if ("hazardDuration" in patch) next.hazardDuration = patch.hazardDuration === "" || patch.hazardDuration === null ? "" : Number(patch.hazardDuration);
+    if ("terrainEffect" in patch) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.terrainEffect, patch.terrainEffect);
+        if (!mapped) errors.push(`Invalid terrainEffect "${patch.terrainEffect}".`);
+        else next.terrainEffect = mapped;
+    }
+    if ("enemyBaseEffect" in patch) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.baseEffect, patch.enemyBaseEffect);
+        if (!mapped) errors.push(`Invalid enemyBaseEffect "${patch.enemyBaseEffect}".`);
+        else next.enemyBaseEffect = mapped;
+    }
+    if ("allyBaseEffect" in patch) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.baseEffect, patch.allyBaseEffect);
+        if (!mapped) errors.push(`Invalid allyBaseEffect "${patch.allyBaseEffect}".`);
+        else next.allyBaseEffect = mapped;
+    }
+    if ("ignoreAoE" in patch) next.ignoreAoE = !!patch.ignoreAoE;
+
+    // 5. Rules mutations (safe add/remove/replace)
+    if (Array.isArray(patch.replaceRules)) {
+        manualRules = [];
+        for (const r of patch.replaceRules) {
+            manualRules.push(await normalizeAgentRule(r, warnings));
+        }
+    }
+    if (Array.isArray(patch.removeRules)) {
+        for (const sel of patch.removeRules) {
+            if (typeof sel === "number" || (sel && typeof sel.index === "number")) {
+                const idx = typeof sel === "number" ? sel : sel.index;
+                if (idx >= 0 && idx < manualRules.length) manualRules[idx] = null;
+            } else if (sel && typeof sel === "object") {
+                const ctx = sel.context ? normalizeEnum(AER_AGENT_ALIASES.ruleContext, sel.context) : null;
+                const out = sel.outcome ? normalizeEnum(AER_AGENT_ALIASES.ruleOutcome, sel.outcome) : null;
+                const cond = sel.conditionUuid ? (await resolveConditionReference(sel.conditionUuid)).value : null;
+                manualRules = manualRules.filter(r => {
+                    if (!r) return false;
+                    const matchCtx = !ctx || r.context === ctx;
+                    const matchOut = !out || r.outcome === out;
+                    const matchCond = !cond || r.conditionUuid === cond;
+                    return !(matchCtx && matchOut && matchCond);
+                });
+            }
+        }
+        manualRules = manualRules.filter(Boolean);
+    }
+    if (Array.isArray(patch.addRules)) {
+        for (const raw of patch.addRules) {
+            const rule = await normalizeAgentRule(raw, warnings);
+            const dupIdx = manualRules.findIndex(r =>
+                r.context === rule.context &&
+                r.outcome === rule.outcome &&
+                r.conditionUuid === rule.conditionUuid &&
+                r.alliance === rule.alliance &&
+                (r.trait || "") === (rule.trait || "") &&
+                (r.damageFormula || "") === (rule.damageFormula || "")
+            );
+            if (dupIdx >= 0) {
+                manualRules[dupIdx] = rule;
+                warnings.push(`Updated existing matching rule for ${rule.context}/${rule.outcome}/${rule.conditionUuid || "effect"} instead of duplicating.`);
+            } else {
+                manualRules.push(rule);
+            }
+        }
+    }
+
+    if (patch.replaceRules || patch.removeRules || patch.addRules) {
+        next.rules = [...manualRules, ...wizardRules];
+    }
+
+    if (errors.length > 0) {
+        return { ok: false, dryRun, errors, warnings };
+    }
+
+    // 6. Compute clean field-level diff for Jeeves's GM preview
+    const allKeys = new Set([...Object.keys(existing), ...Object.keys(next)]);
+    const diff = [];
+    for (const key of allKeys) {
+        const beforeVal = existing[key];
+        const afterVal = next[key];
+        if (JSON.stringify(beforeVal) !== JSON.stringify(afterVal)) {
+            diff.push({ field: key, before: beforeVal ?? null, after: afterVal ?? null });
+        }
+    }
+
+    if (diff.length === 0) {
+        return { ok: true, dryRun, applied: false, diff: [], warnings, summary: `No changes needed for "${doc.name}".`, nextFlags: next };
+    }
+
+    if (!dryRun) {
+        if (doc.documentName === "Macro") {
+            const macroUpdate = {
+                [`flags.${MODULE_ID}`]: next,
+                type: "script",
+                command: `// Managed by AoE Easy Resolve (Edit via the AoE Wizard button)\nconst self = (this?.documentName === "Macro") ? this : await fromUuid("${doc.uuid}");\ngame.modules.get("${MODULE_ID}")?.api?.triggerMacro(self);`
+            };
+            await doc.update(macroUpdate);
+        } else {
+            await doc.update({ [`flags.${MODULE_ID}`]: next });
+        }
+    }
+
+    const summary = `${dryRun ? "Proposed" : "Applied"} ${diff.length} change(s) to "${doc.name}": ${diff.map(d => d.field).join(", ")}.`;
+    return {
+        ok: true,
+        dryRun,
+        applied: !dryRun,
+        documentUuid: doc.uuid,
+        documentName: doc.name,
+        diff,
+        warnings,
+        summary,
+        nextFlags: next
+    };
+}
+
+async function resetItemViaAgent(docOrUuid, { dryRun = true } = {}) {
+    const doc = await resolveAgentDocument(docOrUuid);
+    const perm = canAgentConfigure(doc);
+    if (!perm.allowed) return { ok: false, errors: [perm.reason] };
+
+    const existing = foundry.utils.deepClone(doc.flags?.[MODULE_ID] || {});
+    if (Object.keys(existing).length === 0) {
+        return { ok: true, dryRun, applied: false, diff: [], summary: `"${doc.name}" already has no AoE Easy Resolve overrides.` };
+    }
+
+    const diff = Object.keys(existing).map(k => ({ field: k, before: existing[k], after: null }));
+    if (!dryRun) {
+        await doc.update({ [`flags.-=${MODULE_ID}`]: null });
+    }
+    return {
+        ok: true,
+        dryRun,
+        applied: !dryRun,
+        documentUuid: doc.uuid,
+        documentName: doc.name,
+        diff,
+        summary: `${dryRun ? "Proposed resetting" : "Reset"} all AoE Easy Resolve overrides on "${doc.name}".`
+    };
+}
 Hooks.once("setup", () => {
     const module = game.modules.get(MODULE_ID);
 
@@ -536,14 +1105,39 @@ Hooks.once("setup", () => {
             if (!originItem) return;
             
             await executeEffectRules([{ actor: tokenDoc.actor, id: tokenDoc.id, document: tokenDoc }], moduleContext, "always", originItem, originItem.actor, regionDoc);
+        },
+
+        agent: {
+            getSchema: () => getAgentSchema(),
+            inspectItem: (docOrUuid) => inspectItemForAgent(docOrUuid),
+            previewConfig: (docOrUuid, patch) => configureItemViaAgent(docOrUuid, patch, { dryRun: true }),
+            configureItem: (docOrUuid, patch, options = { dryRun: true }) => configureItemViaAgent(docOrUuid, patch, options),
+            resetItem: (docOrUuid, options = { dryRun: true }) => resetItemViaAgent(docOrUuid, options),
+            findActorItems: async (actorOrUuid, query = "") => {
+                const actor = typeof actorOrUuid === "string" ? await fromUuid(actorOrUuid) : actorOrUuid;
+                if (!actor?.items) return [];
+                const q = String(query || "").trim().toLowerCase();
+                return actor.items
+                    .filter(i => ["spell", "feat", "action", "consumable", "weapon", "equipment", "melee"].includes(i.type))
+                    .filter(i => !q || i.name.toLowerCase().includes(q) || (i.slug || "").includes(q))
+                    .map(i => ({
+                        uuid: i.uuid,
+                        id: i.id,
+                        name: i.name,
+                        type: i.type,
+                        isConfigured: !!(i.flags?.[MODULE_ID] && Object.keys(i.flags[MODULE_ID]).length > 0)
+                    }));
+            }
         }
     };
 });
 
 Hooks.on("preCreateChatMessage", (message, data, options, userId) => {
     if (game.settings.get(MODULE_ID, "disableAutomation")) return;
+    const sysFlags = getSystemFlags(message);
+
     if (window.aoeEasyResolveRollingDamage && (message.isAuthor || userId === game.user.id)) {
-        const isDamageRoll = message.rolls?.some(r => r.constructor?.name === "DamageRoll") || (message.flags?.pf2e?.context?.type || "").includes("damage");
+        const isDamageRoll = message.rolls?.some(r => r.constructor?.name === "DamageRoll") || (sysFlags.context?.type || "").includes("damage");
         if (isDamageRoll) {
             window.aoeEasyResolveDamageRollData = {
                 rolls: message.rolls,
@@ -554,53 +1148,21 @@ Hooks.on("preCreateChatMessage", (message, data, options, userId) => {
     }
 
     if (window.aoeEasyResolveApplying?.isApplying && (message.isAuthor || userId === game.user.id)) {
-        const context = message.flags?.pf2e?.context;
-        const isDamageTaken = context?.type === "damage-taken" || !!message.flags?.pf2e?.appliedDamage;
+        const isNotRoll = !message.rolls?.length;
+        const isDamageTaken = isNotRoll && (
+            !!window.aoeEasyResolveApplying.capturingDamage ||
+            sysFlags.context?.type === "damage-taken" ||
+            !!sysFlags.appliedDamage
+        );
         if (isDamageTaken) {
             const tokenId = window.aoeEasyResolveApplying.activeTokenId || message.speaker?.token;
             const token = canvas.tokens.get(tokenId);
 
-            let pf2eIWR = [];
+            const parsedIwrData = parsePf2eIWR(message);
             const fullHtml = (message.flavor || "") + " " + (message.content || "");
-            let decodedHtml = fullHtml.replace(/&quot;/g, '"');
+            const decodedHtml = fullHtml.replace(/&quot;/g, '"');
 
-            const jsonMatches = decodedHtml.match(/\{[^{}]*(?:resist|weak|immun)[^{}]*\}/gi);
-            if (jsonMatches) {
-                jsonMatches.forEach(obj => {
-                    let strVals = [...obj.matchAll(/"(?:category|type|damageType)"\s*:\s*"([^"]+)"/gi)].map(m => m[1]);
-                    let numVal = obj.match(/"(?:adjustment|value|amount|ignored|reduced|magnitude)"\s*:\s*"?(-?\d+)"?/i)?.[1] || "";
-
-                    if (strVals.length > 0) {
-                        let uniqueVals = [...new Set(strVals.map(s => s.toLowerCase()))];
-                        let iwrKeyword = uniqueVals.find(v => /resist|weak|immun/i.test(v)) || "";
-                        let otherWords = uniqueVals.filter(v => v !== iwrKeyword);
-
-                        if (iwrKeyword) {
-                            let finalStr = iwrKeyword.charAt(0).toUpperCase() + iwrKeyword.slice(1);
-                            if (otherWords.length > 0) finalStr += ": " + otherWords.join(", ");
-                            if (numVal) finalStr += ` (${numVal})`;
-                            pf2eIWR.push(finalStr);
-                        }
-                    }
-                });
-            }
-
-            if (pf2eIWR.length === 0) {
-                let safeHtml = decodedHtml.replace(/\[\{.*?\}\]/g, "");
-                safeHtml = safeHtml.replace(/<[^>]*>/g, " ").replace(/\s\s+/g, " ");
-
-                const textRegex = /\b(?:Resistance|Weakness|Immunity)\s*(?:\d+)?\s*(?:\([^)]+\))?/gi;
-                let textMatches = safeHtml.match(textRegex);
-                if (textMatches) {
-                    textMatches.forEach(m => {
-                        let cleanNote = m.trim();
-                        cleanNote = cleanNote.charAt(0).toUpperCase() + cleanNote.slice(1);
-                        if (!pf2eIWR.includes(cleanNote)) pf2eIWR.push(cleanNote);
-                    });
-                }
-            }
-
-            let appliedDmg = message.flags?.pf2e?.appliedDamage;
+            let appliedDmg = sysFlags.appliedDamage;
             let valTotal = 0;
 
             if (appliedDmg && (appliedDmg.damage !== undefined || appliedDmg.amount !== undefined)) {
@@ -632,7 +1194,9 @@ Hooks.on("preCreateChatMessage", (message, data, options, userId) => {
                 flavor: message.flavor,
                 content: message.content,
                 saveNote: window.aoeEasyResolveApplying.activeSaveNote || "",
-                iwr: [...new Set(pf2eIWR)],
+                iwr: parsedIwrData.strings,
+                iwrEntries: parsedIwrData.entries,
+                otherUpdates: parsedIwrData.otherUpdates,
                 forensics: { valueTotal: valTotal, isHealing: isHeal, mitigatedTotal: mitTotal, isKill: isKill }
             });
             return false;
@@ -783,12 +1347,284 @@ function hasMasteryOfLifeAndDeath(actor) {
     );
 }
 
+function titleCaseLabel(str) {
+    if (!str) return "Untyped";
+    return String(str)
+        .replace(/[-_]/g, " ")
+        .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function parsePf2eIWR(message) {
+    const entries = [];
+    const seen = new Set();
+    const otherUpdates = [];
+
+    const pushEntry = (rawCategory, rawType, rawAdjustment) => {
+        const catLower = String(rawCategory || "").toLowerCase();
+        let category = "other";
+        if (catLower.includes("immun")) category = "immunity";
+        else if (catLower.includes("weak")) category = "weakness";
+        else if (catLower.includes("resist")) category = "resistance";
+
+        const typeLabel = titleCaseLabel(rawType || "General");
+        const num = (rawAdjustment !== undefined && rawAdjustment !== null && rawAdjustment !== "")
+            ? Number(rawAdjustment)
+            : NaN;
+
+        let adjustment = null;
+        if (Number.isFinite(num)) {
+            if (category === "weakness") adjustment = Math.abs(num);
+            else if (category === "resistance" || category === "immunity") adjustment = -Math.abs(num);
+            else adjustment = num;
+        }
+
+        const dedupeKey = `${category}|${typeLabel.toLowerCase()}|${adjustment}`;
+        if (seen.has(dedupeKey)) return;
+        seen.add(dedupeKey);
+
+        const categoryLabel = category === "immunity" ? "Immunity"
+            : category === "weakness" ? "Weakness"
+            : category === "resistance" ? "Resistance"
+            : titleCaseLabel(rawCategory || "Modifier");
+
+        const signedDisplay = adjustment === null
+            ? "Immune"
+            : (adjustment > 0 ? `+${adjustment}` : `${adjustment}`);
+
+        entries.push({
+            category,
+            categoryLabel,
+            typeLabel,
+            adjustment,
+            signedDisplay,
+            isIncrease: adjustment !== null && adjustment > 0
+        });
+    };
+
+    // 1. Structured system flag (pf2e or sf2e)
+    const sysFlags = getSystemFlags(message);
+    const flagIwr = sysFlags.appliedDamage?.iwr;
+    if (Array.isArray(flagIwr)) {
+        for (const item of flagIwr) {
+            if (item.ignored === true) continue;
+            pushEntry(item.category, item.type || item.damageType, item.adjustment ?? item.value ?? item.amount);
+        }
+    }
+
+    // 2. Structured data-applications JSON embedded in PF2e damage-taken HTML
+    const fullHtml = (message.flavor || "") + " " + (message.content || "");
+    const decodedHtml = fullHtml
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&amp;/g, "&");
+
+    if (entries.length === 0) {
+        const appAttrRegex = /data-applications\s*=\s*(?:"(\[[\s\S]*?\])"|'(\[[\s\S]*?\])')/gi;
+        let match;
+        while ((match = appAttrRegex.exec(decodedHtml)) !== null) {
+            const rawJson = match[1] || match[2];
+            try {
+                const parsed = JSON.parse(rawJson);
+                if (Array.isArray(parsed)) {
+                    for (const item of parsed) {
+                        if (item.ignored === true) continue;
+                        pushEntry(
+                            item.category || item.kind,
+                            item.type || item.damageType || item.label,
+                            item.adjustment ?? item.value ?? item.amount ?? item.reduced ?? item.magnitude
+                        );
+                    }
+                }
+            } catch (e) {}
+        }
+    }
+
+    // 3. Regex fallback if PF2e changed markup
+    if (entries.length === 0) {
+        const jsonMatches = decodedHtml.match(/\{[^{}]*(?:resist|weak|immun)[^{}]*\}/gi);
+        if (jsonMatches) {
+            for (const obj of jsonMatches) {
+                const catMatch = obj.match(/"category"\s*:\s*"([^"]+)"/i)?.[1];
+                const typeMatch = obj.match(/"(?:type|damageType)"\s*:\s*"([^"]+)"/i)?.[1];
+                const numMatch = obj.match(/"(?:adjustment|value|amount|ignored|reduced|magnitude)"\s*:\s*"?(-?\d+)"?/i)?.[1];
+                if (catMatch || typeMatch) {
+                    const fallbackCat = catMatch || (/resist|weak|immun/i.test(typeMatch || "") ? typeMatch : "other");
+                    pushEntry(fallbackCat, typeMatch === fallbackCat ? "" : typeMatch, numMatch);
+                }
+            }
+        }
+    }
+
+    // 4. Plain-text tooltip fallback (e.g., "Weakness: area damage (+3)", "Resistance: physical (-6)")
+    if (entries.length === 0) {
+        const plainText = decodedHtml.replace(/<[^>]*>/g, "\n");
+        const lineRegex = /\b(Immunity|Weakness|Resistance)\s*(?::\s*|\s+)([a-zA-Z][a-zA-Z0-9\s,-]*?)(?:\s*\(\s*([+-]?\d+)\s*\)|\s+([+-]?\d+))(?=\s|$|\n|<)/gi;
+        let m;
+        while ((m = lineRegex.exec(plainText)) !== null) {
+            pushEntry(m[1], m[2].trim(), m[3] ?? m[4]);
+        }
+    }
+
+    // Sort in PF2e PEMDAS order: Immunity -> Weakness -> Resistance -> Other
+    const order = { immunity: 0, weakness: 1, resistance: 2, other: 3 };
+    entries.sort((a, b) => (order[a.category] ?? 3) - (order[b.category] ?? 3));
+
+    // Capture non-HP updates (e.g., Shield HP, Stamina) from appliedDamage.updates
+    const updates = sysFlags.appliedDamage?.updates;
+    if (Array.isArray(updates)) {
+        for (const u of updates) {
+            const path = String(u.path || "");
+            if (!path || path.includes("hp.value") || path.includes("hp.temp")) continue;
+            const label = path.includes("shield") ? "Shield HP Update"
+                : path.includes("sp") ? "Stamina Update"
+                : path.split(".").slice(-2).join(".");
+            otherUpdates.push({ label, value: `${u.value}` });
+        }
+    }
+
+    const strings = entries.map(e =>
+        e.adjustment === null
+            ? `${e.categoryLabel}: ${e.typeLabel}`
+            : `${e.categoryLabel}: ${e.typeLabel} (${e.signedDisplay})`
+    );
+
+    return { entries, strings, otherUpdates };
+}
+
+function extractRolledInstances(pf2eDamageRoll) {
+    if (!pf2eDamageRoll?.instances?.length) return [];
+    return pf2eDamageRoll.instances.map(inst => {
+        const isPersistent = !!(inst.persistent || inst.category === "persistent" || inst.options?.has?.("persistent") || inst.options?.includes?.("persistent"));
+        const isPrecision = !!(inst.category === "precision" || inst.options?.has?.("precision") || inst.options?.includes?.("precision"));
+        const rawType = inst.type || "untyped";
+        const diceRolls = [];
+        inst.dice?.forEach(d => {
+            if (d.results?.length) diceRolls.push(`[${d.results.map(r => r.result).join(", ")}]`);
+        });
+        return {
+            type: rawType,
+            typeLabel: titleCaseLabel(rawType),
+            isPersistent,
+            isPrecision,
+            formula: inst.formula || inst.head?.expression || `${inst.total ?? 0}`,
+            diceText: diceRolls.join(" "),
+            total: inst.total ?? 0,
+            displayTotal: isPersistent ? (inst.head?.expression || `${inst.total ?? 0}`) : `${inst.total ?? 0}`
+        };
+    });
+}
+
+function getClientReceiptPermissions(tokenId) {
+    if (game.user.isGM) {
+        return { showIcon: true, showFull: true, canPopout: true, maskRowText: false };
+    }
+
+    const token = canvas.tokens?.get(tokenId);
+    const isOwned = !!(token?.actor?.isOwner);
+
+    const mode = game.settings.get(MODULE_ID, "playerBreakdownMode") || "pf2e";
+    const maskMode = game.settings.get(MODULE_ID, "maskEnemyDamageText") || "never";
+    let pf2eShowBreakdowns = false;
+    let pf2eShowResults = true;
+    try { pf2eShowBreakdowns = !!game.settings.get(game.system.id, "metagame_showBreakdowns"); } catch (e) {
+        try { pf2eShowBreakdowns = !!game.settings.get("pf2e", "metagame_showBreakdowns"); } catch (e2) {}
+    }
+    try { pf2eShowResults = !!game.settings.get(game.system.id, "metagame_showResults"); } catch (e) {
+        try { pf2eShowResults = !!game.settings.get("pf2e", "metagame_showResults"); } catch (e2) {}
+    }
+
+    let showIcon = true;
+    let showFull = false;
+    let canPopout = false;
+
+    if (mode === "gmOnly") {
+        showIcon = false;
+    } else if (mode === "showAll") {
+        showIcon = true;
+        showFull = true;
+        canPopout = true;
+    } else if (mode === "hideEnemies") {
+        showIcon = isOwned;
+        showFull = isOwned;
+        canPopout = isOwned;
+    } else if (mode === "public") {
+        showIcon = true;
+        showFull = isOwned;
+        canPopout = isOwned;
+    } else {
+        // "pf2e" - mirror PF2e metagame_showBreakdowns
+        showFull = isOwned || pf2eShowBreakdowns;
+        canPopout = showFull;
+        showIcon = true;
+    }
+
+    let maskRowText = false;
+    if (!isOwned) {
+        if (maskMode === "always") maskRowText = true;
+        else if (maskMode === "pf2e" && !pf2eShowResults) maskRowText = true;
+    }
+
+    return { showIcon, showFull, canPopout, maskRowText };
+}
+
+function buildHoverTooltipHtml(record, showFull, canPopout) {
+    if (!record) return "";
+    const rows = [];
+
+    if (record.baseBreakdown || record.baseTotal !== null) {
+        rows.push(`<div class="aer-hl-row"><span class="aer-hl-label">Rolled</span><span class="aer-hl-val">${record.baseBreakdown || record.baseTotal}</span></div>`);
+    }
+
+    if (record.saveSummary) {
+        const rightVal = (record.mode === "damage" && record.scaledSubtotal !== null) ? `${record.scaledSubtotal}` : "";
+        rows.push(`<div class="aer-hl-row"><span class="aer-hl-label">${record.saveSummary}</span>${rightVal ? `<span class="aer-hl-val">${rightVal}</span>` : ""}</div>`);
+    }
+
+    if (showFull) {
+        if (record.iwrEntries?.length > 0) {
+            const iwrLines = record.iwrEntries.map(e =>
+                `<div class="aer-hl-row"><span>${e.categoryLabel} (${e.typeLabel})</span><span class="aer-hl-val">${e.signedDisplay}</span></div>`
+            ).join("");
+            rows.push(`<div class="aer-hl-iwr">${iwrLines}</div>`);
+        }
+
+        if ((record.tempDelta || 0) < 0) {
+            rows.push(`<div class="aer-hl-row"><span class="aer-hl-label">Absorbed (Temp HP)</span><span class="aer-hl-val">${record.tempDelta}</span></div>`);
+        }
+
+        if ((record.reconciliationDelta || 0) !== 0) {
+            const sign = record.reconciliationDelta > 0 ? `+${record.reconciliationDelta}` : `${record.reconciliationDelta}`;
+            rows.push(`<div class="aer-hl-row"><span class="aer-hl-label">Other Modifiers</span><span class="aer-hl-val">${sign}</span></div>`);
+        }
+
+        if (record.finalSummary) {
+            rows.push(`<hr class="aer-hl-hr"><div class="aer-hl-row"><span class="aer-hl-label">Final</span><span class="aer-hl-val">${record.finalSummary}</span></div>`);
+        }
+    }
+
+    if (record.appliedPersistent?.length > 0) {
+        const pList = record.appliedPersistent.map(p => `${p.formula} ${p.type}`).join(", ");
+        rows.push(`<div class="aer-hl-row"><span class="aer-hl-label">Persistent</span><span class="aer-hl-val">${pList}</span></div>`);
+    }
+
+    if (record.appliedConditions?.length > 0) {
+        const cleanConds = record.appliedConditions.map(c => c.replace(/<[^>]*>/g, "").trim()).join(", ");
+        rows.push(`<div class="aer-hl-row"><span class="aer-hl-label">Effects</span><span class="aer-hl-val">${cleanConds}</span></div>`);
+    }
+
+    if (canPopout) {
+        rows.push(`<div class="aer-hl-foot">Click for step-by-step math audit</div>`);
+    }
+
+    return `<div class="aer-hover-ledger">${rows.join("")}</div>`;
+}
+
 function formatTargetsData(targetsObj) {
     const dosMap = {
-        "criticalSuccess": { label: "Crit Success", color: "#008000" },
-        "success": { label: "Success", color: "#0000ff" },
-        "failure": { label: "Failure", color: "#ff8c00" },
-        "criticalFailure": { label: "Crit Failure", color: "#ff0000" }
+        "criticalSuccess": { label: "Crit Success", color: "#2ecc71" },
+        "success": { label: "Success", color: "#60a5fa" },
+        "failure": { label: "Failure", color: "#f59e0b" },
+        "criticalFailure": { label: "Crit Failure", color: "#ff5c5c" }
     };
 
     return Object.values(targetsObj || {}).map(t => {
@@ -909,6 +1745,7 @@ async function executeEffectRules(targetsArray, contextStr, outcomeStr, originIt
                 let isComboMatch = false;
                 if (rule.outcome === "failOrWorse" && (outcomeStr === "failure" || outcomeStr === "criticalFailure")) isComboMatch = true;
                 if (rule.outcome === "successOrBetter" && (outcomeStr === "success" || outcomeStr === "criticalSuccess")) isComboMatch = true;
+                if (rule.outcome === "successOrWorse" && ["success", "failure", "criticalFailure"].includes(outcomeStr)) isComboMatch = true;
 
                 if (!isComboMatch) continue;
             }
@@ -1144,7 +1981,50 @@ Hooks.once("init", async function () {
         default: false
     });
 
-    loadTemplates([`modules/${MODULE_ID}/templates/chat-card.hbs`, `modules/${MODULE_ID}/templates/item-config.hbs`]);
+    game.settings.register(MODULE_ID, "playerBreakdownMode", {
+        name: "Resolution Summary Info Visibility (Players)",
+        hint: "Controls what non-GM players see when hovering or clicking the info icon on Resolution Summary cards.",
+        scope: "world",
+        config: true,
+        type: String,
+        choices: {
+            pf2e: "Mirror PF2e Metagame Breakdown Setting",
+            public: "Public Info Only on Enemies (Full on Owned Tokens)",
+            hideEnemies: "Hide Info Icon on Enemies (Owned Tokens Only)",
+            gmOnly: "GM Only (Hide All Info Icons for Players)",
+            showAll: "Show Full Breakdown & Math Audit to Everyone"
+        },
+        default: "pf2e"
+    });
+
+    game.settings.register(MODULE_ID, "maskEnemyDamageText", {
+        name: "Mask Enemy Damage Numbers for Players",
+        hint: "Replaces exact damage totals on non-owned enemy summary rows (e.g., '9 damage' -> 'Damaged') so players cannot back-calculate weaknesses.",
+        scope: "world",
+        config: true,
+        type: String,
+        choices: {
+            never: "Never (Show Exact Numbers)",
+            pf2e: "Mirror PF2e Metagame Show Results Setting",
+            always: "Always Mask Enemy Rows for Players"
+        },
+        default: "never"
+    });
+
+    game.settings.register(MODULE_ID, "allowPlayerAgentConfig", {
+        name: "Allow Players to Use External AoE Configuration API",
+        hint: "When disabled (default), only GMs can apply AoE Easy Resolve configurations through the module's public Agent API. When enabled, players may configure items on actors they own.",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: false
+    });
+
+    loadTemplates([
+        `modules/${MODULE_ID}/templates/chat-card.hbs`,
+        `modules/${MODULE_ID}/templates/item-config.hbs`,
+        `modules/${MODULE_ID}/templates/damage-audit.hbs`
+    ]);
 });
 
 // --- APPLICATION V2 CONFIGURATOR ---
@@ -1236,6 +2116,7 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
                     isAlways: r.outcome === "always",
                     isCS: r.outcome === "criticalSuccess",
                     isSuccessOrBetter: r.outcome === "successOrBetter",
+                    isSuccessOrWorse: r.outcome === "successOrWorse",
                     isFailOrWorse: r.outcome === "failOrWorse",
                     isS: r.outcome === "success",
                     isF: r.outcome === "failure",
@@ -1255,20 +2136,21 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
             })
             .filter(r => r !== null);
 
-        const commonConditions = ["Blinded", "Clumsy", "Dazzled", "Deafened", "Enfeebled", "Fascinated", "Fleeing", "Frightened", "Grabbed", "Immobilized", "Off-Guard", "Paralyzed", "Prone", "Restrained", "Sickened", "Slowed", "Stunned"];
+            const commonConditions = ["Blinded", "Clumsy", "Dazzled", "Deafened", "Enfeebled", "Fascinated", "Fleeing", "Frightened", "Grabbed", "Immobilized", "Off-Guard", "Paralyzed", "Prone", "Restrained", "Sickened", "Slowed", "Stunned", "Suppressed"];
         
-        let rawWizardEffects = Array.isArray(flags.wizardEffects) ? flags.wizardEffects : Object.values(flags.wizardEffects || {});
-        if (rawWizardEffects.length === 0) rawWizardEffects = [{ slug: "frightened", value: 1, duration: "", outcome: "failure" }];
-
-        const mappedWizardEffects = rawWizardEffects.map((e, i) => ({
-            index: i,
-            value: e.value || "",
-            duration: e.duration || "",
-            selCF: e.outcome === "criticalFailure" ? "selected" : "",
-            selFailOrWorse: e.outcome === "failOrWorse" ? "selected" : "",
-            selF: e.outcome === "failure" ? "selected" : "",
-            selS: e.outcome === "success" ? "selected" : "",
-            selSuccessOrBetter: e.outcome === "successOrBetter" ? "selected" : "",
+            let rawWizardEffects = Array.isArray(flags.wizardEffects) ? flags.wizardEffects : Object.values(flags.wizardEffects || {});
+            if (rawWizardEffects.length === 0) rawWizardEffects = [{ slug: "frightened", value: 1, duration: "", outcome: "failure" }];
+    
+            const mappedWizardEffects = rawWizardEffects.map((e, i) => ({
+                index: i,
+                value: e.value || "",
+                duration: e.duration || "",
+                selCF: e.outcome === "criticalFailure" ? "selected" : "",
+                selFailOrWorse: e.outcome === "failOrWorse" ? "selected" : "",
+                selF: e.outcome === "failure" ? "selected" : "",
+                selS: e.outcome === "success" ? "selected" : "",
+                selSuccessOrWorse: e.outcome === "successOrWorse" ? "selected" : "",
+                selSuccessOrBetter: e.outcome === "successOrBetter" ? "selected" : "",
             selCS: e.outcome === "criticalSuccess" ? "selected" : "",
             selAlways: e.outcome === "always" ? "selected" : "",
             conditionOptions: commonConditions.map(c => ({ key: c.toLowerCase(), label: c, selected: e.slug === c.toLowerCase() ? "selected" : "" }))
@@ -1642,6 +2524,114 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
     }
 }
 
+// --- APPLICATION V2 DAMAGE MATH AUDIT SHEET ---
+class AoEDamageAuditApp extends HandlebarsApplicationMixin(ApplicationV2) {
+    static instances = new Map();
+
+    constructor(messageId, tokenId, record) {
+        const key = `${messageId}-${tokenId}`;
+        super({ id: `aer-audit-${key}` });
+        this.auditKey = key;
+        this.messageId = messageId;
+        this.tokenId = tokenId;
+        this.record = record;
+        AoEDamageAuditApp.instances.set(key, this);
+    }
+
+    get title() {
+        return `Damage Audit: ${this.record?.tokenName || "Target"}`;
+    }
+
+    static DEFAULT_OPTIONS = {
+        window: {
+            title: "AoE Damage Math Audit",
+            icon: "fas fa-calculator",
+            resizable: true
+        },
+        position: { width: 450, height: 540 },
+        actions: {
+            closeAudit: function() { this.close(); }
+        }
+    };
+
+    static PARTS = {
+        audit: { template: `modules/${MODULE_ID}/templates/damage-audit.hbs` }
+    };
+
+    static async show(messageId, tokenId) {
+        const perms = getClientReceiptPermissions(tokenId);
+        if (!perms.canPopout) return;
+
+        const msg = game.messages.get(messageId);
+        const record = msg?.getFlag(MODULE_ID, "receiptData")?.[tokenId];
+        if (!record) return ui.notifications.warn("AoE Easy Resolve | No detailed math record stored for this row.");
+
+        const key = `${messageId}-${tokenId}`;
+        let app = this.instances.get(key);
+        if (app) {
+            app.record = record;
+            return app.render(true, { focus: true });
+        }
+        app = new this(messageId, tokenId, record);
+        return app.render(true);
+    }
+
+    async _prepareContext(options) {
+        const r = this.record;
+        const showDefenseSteps = r.mode === "damage";
+        const hasReconciliationDelta = showDefenseSteps && (r.reconciliationDelta || 0) !== 0;
+        const hasOverkill = showDefenseSteps && (r.overkill || 0) > 0;
+        const hasModifiersStep = showDefenseSteps && ((r.otherUpdates?.length > 0) || hasReconciliationDelta || hasOverkill);
+
+        let finalStepNum = 3;
+        if (showDefenseSteps) finalStepNum = hasModifiersStep ? 5 : 4;
+
+        const badgeMap = {
+            criticalSuccess: "Crit Success",
+            success: "Success",
+            failure: "Failure",
+            criticalFailure: "Crit Failure"
+        };
+        let outcomeBadge = r.isNoSave ? "Auto-Hit" : (badgeMap[r.dos] || "Resolved");
+        let badgeClass = r.isNoSave ? "failure" : (r.dos || "neutral");
+        if (r.mode === "heal") { outcomeBadge = "Healing"; badgeClass = "heal"; }
+        else if (r.mode === "immune") { outcomeBadge = "Immune"; badgeClass = "neutral"; }
+        else if (r.mode === "effectOnly") { outcomeBadge = "Effect"; badgeClass = "neutral"; }
+
+        const hpDelta = r.hpDelta || 0;
+        const tempDelta = r.tempDelta || 0;
+        const hpDeltaDisplay = hpDelta > 0 ? `+${hpDelta} HP` : (hpDelta < 0 ? `${hpDelta} HP` : "0 HP");
+        const tempDeltaDisplay = tempDelta > 0 ? `+${tempDelta} Temp` : `${tempDelta} Temp`;
+
+        return {
+            ...r,
+            outcomeBadge,
+            badgeClass,
+            hasRolled: r.rolledInstances?.length > 0,
+            hasScaled: r.scaledInstances?.length > 0,
+            showDefenseSteps,
+            hasIwr: r.iwrEntries?.length > 0,
+            hasModifiersStep,
+            hasReconciliationDelta,
+            isPositiveDelta: (r.reconciliationDelta || 0) > 0,
+            reconciliationDisplay: (r.reconciliationDelta || 0) > 0 ? `+${r.reconciliationDelta}` : `${r.reconciliationDelta}`,
+            hasOverkill,
+            finalStepNum,
+            tempChanged: tempDelta !== 0,
+            hpChanged: hpDelta !== 0,
+            isHealMode: r.mode === "heal",
+            hpDeltaDisplay,
+            tempDeltaDisplay,
+            hasEffects: (r.appliedConditions?.length > 0) || (r.appliedPersistent?.length > 0)
+        };
+    }
+
+    _onClose(options) {
+        super._onClose(options);
+        AoEDamageAuditApp.instances.delete(this.auditKey);
+    }
+}
+
 // --- ITEM & MACRO SHEET INJECTION (THE CLEAN ENTRY POINTS) ---
 Hooks.on("getItemSheetHeaderButtons", (app, buttons) => {
     if (!["spell", "feat", "action", "consumable", "weapon", "equipment", "melee"].includes(app.item.type)) return;
@@ -1776,7 +2766,8 @@ Hooks.on("createChatMessage", async (message, options, userId) => {
     const flags = message.flags[MODULE_ID];
 
     if (message.isAuthor) {
-        const context = message.flags?.pf2e?.context;
+        const sysFlags = getSystemFlags(message);
+        const context = sysFlags.context;
         if (!context) return;
 
         if (context.type === "saving-throw") {
@@ -1846,7 +2837,7 @@ Hooks.on("createChatMessage", async (message, options, userId) => {
         }
 
         if (context.type === "damage-roll") {
-            const itemUuid = message.item?.uuid || message.flags?.pf2e?.origin?.uuid;
+            const itemUuid = message.item?.uuid || sysFlags.origin?.uuid;
             if (itemUuid) {
                 const recentAoEMsgs = game.messages.filter(m => {
                     if (Date.now() - m.timestamp > 1800000) return false; 
@@ -1882,8 +2873,8 @@ Hooks.on("createChatMessage", async (message, options, userId) => {
                         }
                         
                         let dmgMsg = message;
-                        if (dmgMsg && dmgMsg.flags?.pf2e?.modifiers) {
-                            const mods = dmgMsg.flags.pf2e.modifiers.filter(m => m.enabled && !m.ignored);
+                        if (sysFlags.modifiers) {
+                            const mods = sysFlags.modifiers.filter(m => m.enabled && !m.ignored);
                             if (mods.length > 0) {
                                 tooltipParts.push(`<hr style="margin: 3px 0; border-color: #777;">`);
                                 mods.forEach(m => {
@@ -1960,8 +2951,9 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
     const item = message.item;
     const flags = item?.flags[MODULE_ID] || {};
 
-    const contextType = message.flags.pf2e?.context?.type;
-    const isRollCard = message.isRoll || message.rolls?.length > 0 || (contextType && contextType !== "spell-cast" && contextType !== "item-chat");
+    const msgSysFlags = getSystemFlags(message);
+    const contextType = msgSysFlags.context?.type;
+    const isRollCard = message.isRoll || message.rolls?.length > 0 || (contextType && !["spell-cast", "item-chat", "area-fire", "auto-fire"].includes(contextType));
     const isTactical = flags.tacticalDrawing || false;
     
     const $html = html instanceof jQuery ? html : $(html);
@@ -2230,6 +3222,43 @@ if (message.getFlag(MODULE_ID, "isResolutionSummary")) {
             }
         });
     }
+    const receiptData = message.getFlag(MODULE_ID, "receiptData") || {};
+
+    $html.find(".aer-receipt-row").each((i, rowEl) => {
+        const $row = $(rowEl);
+        const tokenId = rowEl.dataset.tokenId;
+        const record = receiptData[tokenId];
+        const perms = getClientReceiptPermissions(tokenId);
+        const $icon = $row.find(".aer-info-icon");
+
+        if (perms.maskRowText && record) {
+            const $text = $row.find(".aer-receipt-text");
+            if (record.mode === "immune") $text.html(`<span style="font-weight: bold; color: #888;">Immune</span>`);
+            else if (record.mode === "heal") $text.html(`<span style="color: #4ade80; font-weight: bold;">Healed</span>`);
+            else if (record.mode === "noDamage") $text.html(`<span style="font-weight: bold; color: #888;">Unaffected</span>`);
+            else if (record.mode === "effectOnly") $text.html(`<span style="font-weight: bold; color: #888;">Effect Applied</span>`);
+            else if ((record.hpDelta || 0) < 0 || (record.tempDelta || 0) < 0) $text.html(`<span style="font-weight: bold;">Damaged</span>`);
+            else $text.html(`<span style="font-weight: bold; color: #888;">No Damage</span>`);
+        }
+
+        if (!perms.showIcon) {
+            $icon.remove();
+            return;
+        }
+
+        if (record) {
+            const tooltipHtml = buildHoverTooltipHtml(record, perms.showFull, perms.canPopout);
+            $icon.attr("data-tooltip", tooltipHtml).attr("data-tooltip-direction", "LEFT");
+
+            if (perms.canPopout) {
+                $icon.addClass("aer-audit-clickable").off("click").on("click", (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    AoEDamageAuditApp.show(message.id, tokenId);
+                });
+            }
+        }
+    });
     return;
 }
 
@@ -2386,16 +3415,116 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
 
         if (useCustomDamage && customDamageFormula) {
             const pf2eDamageClass = CONFIG.Dice.rolls.find(r => r.name === "DamageRoll") || Roll;
+            let safeFormula = customDamageFormula.replace(/\]\s*\+\s*/g, "], ");
+            const rollData = originItem ? originItem.getRollData() : {};
+            safeFormula = Roll.replaceFormulaData(safeFormula, rollData);
+            let fullFormula = customDamageType ? `(${safeFormula})[${customDamageType}]` : safeFormula;
+
+            const showDialogs = game.user.settings?.showDamageDialogs
+                ?? game.user.flags?.[game.system.id]?.settings?.showDamageDialogs
+                ?? game.user.flags?.pf2e?.settings?.showDamageDialogs
+                ?? true;
+            const shouldPrompt = event?.shiftKey ? !showDialogs : showDialogs;
+
+            if (shouldPrompt) {
+                const dialogTitle = `${originItem?.name || aoeData.itemName || "Custom"}: Damage Roll`;
+                const esc = foundry.utils.escapeHTML ?? (t => String(t));
+                const content = `
+                    <div class="aer-custom-dmg-dialog" style="display: flex; flex-direction: column; gap: 8px;">
+                        <div class="form-group">
+                            <label style="font-weight: bold;">Damage Formula</label>
+                            <input type="text" name="formula" value="${esc(fullFormula)}" style="width: 100%;" />
+                        </div>
+                        <div class="form-group">
+                            <label style="font-weight: bold;">Modifier / Extra Dice</label>
+                            <input type="text" name="bonus" value="" placeholder="e.g. +2, -1, or 1d6[fire]" style="width: 100%;" />
+                        </div>
+                        <p style="margin: 0; font-size: 0.8em; opacity: 0.75;">Hold Shift while clicking Roll Damage to skip this dialog.</p>
+                    </div>
+                `;
+
+                let dialogResult = null;
+                if (foundry.applications?.api?.DialogV2) {
+                    dialogResult = await foundry.applications.api.DialogV2.wait({
+                        window: { title: dialogTitle, icon: "fas fa-dice-d20" },
+                        position: { width: 380 },
+                        content,
+                        rejectClose: false,
+                        buttons: [
+                            {
+                                action: "roll",
+                                label: "Roll",
+                                icon: "fas fa-dice-d20",
+                                default: true,
+                                callback: (_ev, button) => ({
+                                    formula: button.form?.elements?.formula?.value?.trim() || "",
+                                    bonus: button.form?.elements?.bonus?.value?.trim() || ""
+                                })
+                            },
+                            {
+                                action: "cancel",
+                                label: "Cancel",
+                                icon: "fas fa-times",
+                                callback: () => null
+                            }
+                        ]
+                    });
+                } else {
+                    dialogResult = await new Promise((resolve) => {
+                        let resolved = false;
+                        new Dialog({
+                            title: dialogTitle,
+                            content: `<form>${content}</form>`,
+                            buttons: {
+                                roll: {
+                                    icon: '<i class="fas fa-dice-d20"></i>',
+                                    label: "Roll",
+                                    callback: (dlgHtml) => {
+                                        resolved = true;
+                                        resolve({
+                                            formula: dlgHtml.find('input[name="formula"]').val()?.trim() || "",
+                                            bonus: dlgHtml.find('input[name="bonus"]').val()?.trim() || ""
+                                        });
+                                    }
+                                },
+                                cancel: {
+                                    icon: '<i class="fas fa-times"></i>',
+                                    label: "Cancel",
+                                    callback: () => { resolved = true; resolve(null); }
+                                }
+                            },
+                            default: "roll",
+                            close: () => { if (!resolved) resolve(null); }
+                        }, { width: 380 }).render(true);
+                    });
+                }
+
+                if (!dialogResult || !dialogResult.formula) return;
+                fullFormula = dialogResult.formula;
+
+                if (dialogResult.bonus) {
+                    const bonus = dialogResult.bonus.replace(/\]\s*\+\s*/g, "], ");
+                    if (/\[[^\]]+\]/.test(bonus)) {
+                        fullFormula = `${fullFormula}, ${bonus.replace(/^\+\s*/, "")}`;
+                    } else {
+                        const signed = /^[+-]/.test(bonus) ? bonus : `+ ${bonus}`;
+                        const parts = fullFormula.split(",");
+                        const firstMatch = parts[0].trim().match(/^([\s\S]+?)(\[[^\]]+\])$/);
+                        if (firstMatch) {
+                            parts[0] = `(${firstMatch[1].trim()} ${signed})${firstMatch[2]}`;
+                            fullFormula = parts.join(", ");
+                        } else {
+                            fullFormula = `(${fullFormula}) ${signed}`;
+                        }
+                    }
+                }
+            }
+
             try {
-                let safeFormula = customDamageFormula.replace(/\]\s*\+\s*/g, "], ");
-                const rollData = originItem ? originItem.getRollData() : {};
-                safeFormula = Roll.replaceFormulaData(safeFormula, rollData);
-                
-                const fullFormula = customDamageType ? `(${safeFormula})[${customDamageType}]` : safeFormula;
                 dRoll = new pf2eDamageClass(fullFormula, rollData);
                 await dRoll.evaluate();
             } catch (e) {
-                ui.notifications.error(`AoE Easy Resolve | Invalid custom damage formula: ${customDamageFormula}`);
+                ui.notifications.error(`AoE Easy Resolve | Invalid custom damage formula: ${fullFormula}`);
                 return;
             }
         } else if (originItem?.system?.damage && Object.keys(originItem.system.damage).length > 0) {
@@ -2491,8 +3620,9 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
             dRoll.dice.forEach(d => tooltipParts.push(`d${d.faces}: [${d.results.map(r => r.result).join(", ")}]`));
         }
 
-        if (rollFlags && rollFlags.pf2e?.modifiers) {
-            const mods = rollFlags.pf2e.modifiers.filter(m => m.enabled && !m.ignored);
+        const sysRollFlags = rollFlags?.[game.system.id] || rollFlags?.pf2e || rollFlags?.sf2e;
+        if (sysRollFlags?.modifiers) {
+            const mods = sysRollFlags.modifiers.filter(m => m.enabled && !m.ignored);
             if (mods.length > 0) {
                 tooltipParts.push(`<hr style="margin: 3px 0; border-color: #777;">`);
                 mods.forEach(m => {
@@ -3357,6 +4487,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
         window.aoeEasyResolveApplying = { isApplying: true, receipt: [] };
 
         try {
+            const baseRolledInstances = extractRolledInstances(pf2eDamageRoll);
             let applyPayload = { targets: aoeData.targets, originItem: originItem, damageTotal: aoeData.damageTotal, messageId: message.id };
             applyPayload = await game.modules.get(MODULE_ID).api.runInterceptors("preApplyDamage", applyPayload);
 
@@ -3367,8 +4498,30 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     if (targetData.hasApplied) continue; 
 
                     const preHP = token.actor.system.attributes.hp?.value ?? 0;
+                    const maxHP = token.actor.system.attributes.hp?.max ?? preHP;
                     const preTemp = token.actor.system.attributes.hp?.temp ?? 0;
                     const receiptStartLen = window.aoeEasyResolveApplying.receipt.length;
+
+                    const tokenAudit = {
+                        tokenId,
+                        tokenName: token.name,
+                        tokenImg: token.document?.texture?.src || "icons/svg/mystery-man.svg",
+                        itemName: originItem ? originItem.name : (aoeData.itemName || "Effect Resolution"),
+                        baseTotal: aoeData.damageTotal ?? null,
+                        baseBreakdown: aoeData.damageBreakdown ?? null,
+                        rolledInstances: baseRolledInstances,
+                        mode: "effectOnly",
+                        dos: targetData.degreeOfSuccess || null,
+                        isNoSave: !!aoeData.noSave,
+                        multiplier: 1,
+                        saveSummary: "",
+                        scaledInstances: [],
+                        scaledSubtotal: 0,
+                        appliedPersistent: [],
+                        preHP,
+                        maxHP,
+                        preTemp
+                    };
 
                     window.aoeEasyResolveApplying.activeSaveNote = ""; 
                     window.aoeEasyResolveApplying.activeTokenId = tokenId;
@@ -3457,10 +4610,18 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     if (forcedEffect === "immune") effectType = "none";
 
                     if (effectType === "none") { 
+                        tokenAudit.mode = "immune";
+                        tokenAudit.multiplier = 0;
+                        tokenAudit.saveSummary = "Target is Immune";
+                        tokenAudit.postHP = preHP;
+                        tokenAudit.postTemp = preTemp;
+                        tokenAudit.hpDelta = 0;
+                        tokenAudit.tempDelta = 0;
                         window.aoeEasyResolveApplying.receipt.push({
                             tokenId: tokenId, speaker: { alias: token.name }, img: token.document?.texture?.src || "icons/svg/mystery-man.svg",
                             content: `<span style="font-weight: bold; color: #888;">Immune. Takes no damage.</span>`, saveNote: "Target is Immune",
-                            forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false }
+                            forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false },
+                            audit: tokenAudit
                         });
                         processedCount++; 
                         msgUpdates[`flags.${MODULE_ID}.targets.${tokenId}.hasApplied`] = true; 
@@ -3498,10 +4659,17 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                             }
                         }
 
-                        if (isNoSave && !isHealEffect) {
+                        tokenAudit.dos = dos;
+                        tokenAudit.multiplier = multiplier;
+                        if (isHealEffect) {
+                            tokenAudit.mode = "heal";
+                            tokenAudit.saveSummary = "Healing Applied (x1)";
+                        } else if (isNoSave) {
+                            tokenAudit.saveSummary = `Auto-Hit (x1)`;
                             window.aoeEasyResolveApplying.activeSaveNote = `Auto-Hit (x1)`;
-                        } else if (!isHealEffect) {
+                        } else {
                             const dosMap = { "criticalSuccess": "Crit Success", "success": "Success", "failure": "Failure", "criticalFailure": "Crit Failure" };
+                            tokenAudit.saveSummary = `Save: ${dosMap[dos] || dos} (x${multiplier})`;
                             window.aoeEasyResolveApplying.activeSaveNote = `Save Mitigation: ${dosMap[dos] || dos} (x${multiplier})`;
                         }
 
@@ -3541,12 +4709,25 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                                 const rawType = inst.type || "untyped";
                                                 const flavor = (overrideType && ["void", "vitality", "negative", "positive", "untyped"].includes(rawType)) ? overrideType : rawType;
 
+                                                const baseTotal = inst.total !== undefined ? inst.total : (aoeData.damageTotal || 0);
+                                                const wasOverridden = rawType !== flavor;
+
                                                 if (flavor === "vitality" && !lifeState.isVoidHealing) {
                                                     skippedImmuneInstance = true;
+                                                    tokenAudit.scaledInstances.push({
+                                                        rawTotal: baseTotal, scaledTotal: 0, rawTypeLabel: titleCaseLabel(rawType),
+                                                        finalTypeLabel: titleCaseLabel(flavor), wasOverridden, isPersistent,
+                                                        skippedReason: "Living target immune to Vitality"
+                                                    });
                                                     continue;
                                                 }
                                                 if (flavor === "void" && !lifeState.isLiving) {
                                                     skippedImmuneInstance = true;
+                                                    tokenAudit.scaledInstances.push({
+                                                        rawTotal: baseTotal, scaledTotal: 0, rawTypeLabel: titleCaseLabel(rawType),
+                                                        finalTypeLabel: titleCaseLabel(flavor), wasOverridden, isPersistent,
+                                                        skippedReason: "Undead/Construct immune to Void"
+                                                    });
                                                     continue;
                                                 }
 
@@ -3555,11 +4736,19 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                                         let pFormula = inst.head?.expression || inst.total?.toString() || "0";
                                                         if (multiplier !== 1) pFormula = `(${pFormula}) * ${multiplier}`;
                                                         appliedPersistent.push({ formula: pFormula, type: flavor });
+                                                        tokenAudit.scaledInstances.push({
+                                                            rawTotal: baseTotal, scaledTotal: 0, rawTypeLabel: titleCaseLabel(rawType),
+                                                            finalTypeLabel: titleCaseLabel(flavor), wasOverridden, isPersistent: true,
+                                                            persistentFormula: pFormula
+                                                        });
                                                     }
                                                 } else {
-                                                    const baseTotal = inst.total !== undefined ? inst.total : (aoeData.damageTotal || 0);
                                                     const scaled = Math.floor(baseTotal * multiplier);
                                                     formulaParts.push(`${scaled}[${flavor}]`);
+                                                    tokenAudit.scaledInstances.push({
+                                                        rawTotal: baseTotal, scaledTotal: scaled, rawTypeLabel: titleCaseLabel(rawType),
+                                                        finalTypeLabel: titleCaseLabel(flavor), wasOverridden, isPersistent: false
+                                                    });
                                                 }
                                             }
                                         }
@@ -3578,6 +4767,9 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                 }
 
                                 const immediateTotal = damageToApply?.total || 0;
+                                tokenAudit.scaledSubtotal = immediateTotal;
+                                tokenAudit.appliedPersistent = appliedPersistent;
+                                tokenAudit.mode = (!damageToApply && skippedImmuneInstance && appliedPersistent.length === 0) ? "immune" : "damage";
 
                                 if (!damageToApply && skippedImmuneInstance && appliedPersistent.length === 0) {
                                     window.aoeEasyResolveApplying.receipt.push({
@@ -3596,7 +4788,12 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                     try {
                                         if (token.actor.applyDamage) {
                                             const pf2eOriginItem = originItem?.documentName === "Item" ? originItem : null;
-                                            await token.actor.applyDamage({ damage: damageToApply, token: token.document, item: pf2eOriginItem, rollOptions: extraTraits });
+                                            window.aoeEasyResolveApplying.capturingDamage = true;
+                                            try {
+                                                await token.actor.applyDamage({ damage: damageToApply, token: token.document, item: pf2eOriginItem, rollOptions: extraTraits });
+                                            } finally {
+                                                window.aoeEasyResolveApplying.capturingDamage = false;
+                                            }
                                         } else {
                                             throw new Error("PF2e applyDamage API not found on actor."); 
                                         }
@@ -3642,6 +4839,8 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                 }
                             }
                         } else {
+                            tokenAudit.mode = "noDamage";
+                            tokenAudit.scaledSubtotal = 0;
                             window.aoeEasyResolveApplying.receipt.push({
                                 tokenId: tokenId, speaker: { alias: token.name }, img: token.document?.texture?.src || "icons/svg/mystery-man.svg",
                                 content: `<span style="font-weight: bold; color: #888;">Takes no damage.</span>`, saveNote: window.aoeEasyResolveApplying.activeSaveNote || "Complete Mitigation",
@@ -3652,16 +4851,39 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
 
                     const postHP = token.actor.system.attributes.hp?.value ?? preHP;
                     const postTemp = token.actor.system.attributes.hp?.temp ?? preTemp;
+                    tokenAudit.postHP = postHP;
+                    tokenAudit.postTemp = postTemp;
+                    tokenAudit.hpDelta = postHP - preHP;
+                    tokenAudit.tempDelta = postTemp - preTemp;
+                    if (tokenAudit.mode === "heal") tokenAudit.scaledSubtotal = Math.max(0, tokenAudit.hpDelta);
+
                     if (window.aoeEasyResolveApplying.receipt.length > receiptStartLen) {
                         const targetEntry = window.aoeEasyResolveApplying.receipt[receiptStartLen];
                         if (targetEntry && targetEntry.tokenId === tokenId) {
-                            targetEntry.hpDelta = postHP - preHP;
-                            targetEntry.tempDelta = postTemp - preTemp;
+                            targetEntry.hpDelta = tokenAudit.hpDelta;
+                            targetEntry.tempDelta = tokenAudit.tempDelta;
+                            targetEntry.audit = tokenAudit;
                         }
+                    } else if (tokenAudit.mode === "damage") {
+                        const lostTotal = Math.max(0, -tokenAudit.hpDelta) + Math.max(0, -tokenAudit.tempDelta);
+                        window.aoeEasyResolveApplying.receipt.push({
+                            tokenId,
+                            speaker: { alias: token.name },
+                            img: token.document?.texture?.src || "icons/svg/mystery-man.svg",
+                            content: lostTotal > 0 ? `<span style="font-weight: bold;">${lostTotal} damage.</span>` : `<span style="font-weight: bold; color: #888;">No damage.</span>`,
+                            saveNote: window.aoeEasyResolveApplying.activeSaveNote || "",
+                            hpDelta: tokenAudit.hpDelta,
+                            tempDelta: tokenAudit.tempDelta,
+                            audit: tokenAudit,
+                            forensics: { valueTotal: lostTotal, isHealing: false, mitigatedTotal: 0, isKill: postHP <= 0 }
+                        });
                     }
 
                     const saveContext = aoeData.isReactive ? "reactiveSave" : "save";
                     await executeEffectRules([token], saveContext, dos, originItem, message.actor);
+
+                    const effectOnlyEntry = window.aoeEasyResolveApplying.receipt.find(r => r.tokenId === tokenId && !r.audit);
+                    if (effectOnlyEntry) effectOnlyEntry.audit = tokenAudit;
                     
                     processedCount++; 
                     msgUpdates[`flags.${MODULE_ID}.targets.${tokenId}.hasApplied`] = true;
@@ -3714,17 +4936,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                         }
                     }
 
-                    let forensicTooltip = `<strong>Base Roll:</strong> ${totalDmg}`;
-                    if (entry.saveNote) forensicTooltip += `<br><strong>${entry.saveNote}</strong>`;
-
-                    if (entry.iwr && entry.iwr.length > 0) {
-                        entry.iwr.forEach(note => {
-                            forensicTooltip += `<br><span style='color:#ff6b6b'>IWR:</span> ${note}`;
-                        });
-                    }
-
-                    const safeTooltip = forensicTooltip.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-                  let cleanContent = (entry.flavor || "") + " " + (entry.content || "");
+                    let cleanContent = (entry.flavor || "") + " " + (entry.content || "");
                   
                   cleanContent = cleanContent.replace(/<button\b[^>]*>[\s\S]*?<\/button>/gi, "");
                   cleanContent = cleanContent.replace(/<a\b[^>]*data-action=["']?revert-(damage|healing)["']?[^>]*>[\s\S]*?<\/a>/gi, "");
@@ -3750,7 +4962,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                       <div class="aer-receipt-main">
                           <span class="aer-receipt-text">${cleanContent}</span>
                           ${undoBtnHtml}
-                          <i class="fas fa-info-circle aer-info-icon" data-tooltip="${safeTooltip}" data-tooltip-direction="LEFT" style="color: var(--aer-border); cursor: help; flex-shrink: 0;"></i>
+                          <i class="fas fa-info-circle aer-info-icon" data-token-id="${entry.tokenId}" style="color: var(--aer-border); cursor: help; flex-shrink: 0;"></i>
                       </div>
                       ${entry.appliedConditions && entry.appliedConditions.length > 0 ? `<div class="aer-receipt-chips">${entry.appliedConditions.join("")}</div>` : ""}
                   </div>`;
@@ -3779,14 +4991,71 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                 });
 
                 const undoData = {};
+                const receiptData = {};
+
                 for (const entry of receiptList) {
-                    if ((entry.hpDelta || 0) !== 0 || (entry.tempDelta || 0) !== 0) {
-                        undoData[entry.tokenId] = {
-                            hpDelta: entry.hpDelta || 0,
-                            tempDelta: entry.tempDelta || 0,
-                            reverted: false
-                        };
+                    const hpDelta = entry.hpDelta || 0;
+                    const tempDelta = entry.tempDelta || 0;
+
+                    if (hpDelta !== 0 || tempDelta !== 0) {
+                        undoData[entry.tokenId] = { hpDelta, tempDelta, reverted: false };
                     }
+
+                    const a = entry.audit || {
+                        tokenId: entry.tokenId,
+                        tokenName: entry.speaker?.alias || "Target",
+                        tokenImg: entry.img || "icons/svg/mystery-man.svg",
+                        itemName: title,
+                        baseTotal: totalDmg ?? null,
+                        baseBreakdown: dmgBreakdown ?? null,
+                        rolledInstances: [],
+                        mode: "effectOnly",
+                        multiplier: 1,
+                        saveSummary: entry.saveNote || "",
+                        scaledInstances: [],
+                        scaledSubtotal: 0,
+                        appliedPersistent: [],
+                        preHP: 0, postHP: 0, maxHP: 0, preTemp: 0, postTemp: 0
+                    };
+
+                    const iwrEntries = entry.iwrEntries || [];
+                    const hasUnquantifiedImmunity = iwrEntries.some(e => e.category === "immunity" && e.adjustment === null);
+                    const iwrSum = iwrEntries.reduce((acc, e) => acc + (Number.isFinite(e.adjustment) ? e.adjustment : 0), 0);
+                    const afterIwr = hasUnquantifiedImmunity ? 0 : Math.max(0, (a.scaledSubtotal || 0) + iwrSum);
+
+                    const actualTotalLoss = Math.max(0, -hpDelta) + Math.max(0, -tempDelta);
+                    let overkill = 0;
+                    let reconciliationDelta = 0;
+
+                    if (a.mode === "damage") {
+                        const hitZero = (a.postHP ?? 1) === 0 && afterIwr > actualTotalLoss && (entry.forensics?.isKill || (entry.forensics?.valueTotal || 0) >= afterIwr);
+                        if (hitZero) {
+                            overkill = afterIwr - actualTotalLoss;
+                        } else if (!(hasUnquantifiedImmunity && actualTotalLoss === 0)) {
+                            reconciliationDelta = actualTotalLoss - afterIwr;
+                        }
+                    }
+
+                    let finalSummary = "0 HP change";
+                    if (a.mode === "immune") finalSummary = "Immune (0 HP)";
+                    else if (a.mode === "heal") finalSummary = `+${Math.max(0, hpDelta)} HP recovered`;
+                    else if (actualTotalLoss > 0) {
+                        finalSummary = `${Math.max(0, -hpDelta)} HP lost` + (tempDelta < 0 ? ` (${Math.abs(tempDelta)} Temp)` : "");
+                    }
+
+                    receiptData[entry.tokenId] = {
+                        ...a,
+                        hpDelta,
+                        tempDelta,
+                        iwrEntries,
+                        otherUpdates: entry.otherUpdates || [],
+                        afterIwr,
+                        reconciliationDelta,
+                        overkill,
+                        finalSummary,
+                        isKill: !!entry.forensics?.isKill,
+                        appliedConditions: entry.appliedConditions || []
+                    };
                 }
 
                 await ChatMessage.create({
@@ -3798,7 +5067,8 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                             actionName: title,
                             origin: originItem ? originItem.uuid : null,
                             parsedResults: parserData,
-                            undoData: undoData
+                            undoData: undoData,
+                            receiptData: receiptData
                         }
                     }
                 });
@@ -4427,8 +5697,9 @@ const executeShapeProcessing = async (doc) => {
             let cache = window.aoeEasyResolveCache;
             window.aoeEasyResolveCache = null; 
 
-            if (!cache && doc.flags?.pf2e?.origin?.uuid) {
-                const originItem = await resolveOriginUuid(doc.flags.pf2e.origin.uuid);
+            const docSysFlags = getSystemFlags(doc);
+            if (!cache && docSysFlags.origin?.uuid) {
+                const originItem = await resolveOriginUuid(docSysFlags.origin.uuid);
                 if (originItem) {
                     const aoeFlags = originItem.flags?.[MODULE_ID] || {};
                     let finalDC = aoeFlags.useOverride 
@@ -4442,8 +5713,8 @@ const executeShapeProcessing = async (doc) => {
                         dc: finalDC,
                         type: finalType,
                         hazardDuration: aoeFlags.hazardDuration || null,
-                        originMessageId: doc.flags?.pf2e?.messageId || null,
-                        castLevel: doc.flags?.pf2e?.origin?.castLevel || originItem.system?.level?.value || 1
+                        originMessageId: docSysFlags.messageId || null,
+                        castLevel: docSysFlags.origin?.castLevel || originItem.system?.level?.value || 1
                     };
                 }
             }

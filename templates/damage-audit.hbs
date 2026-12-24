@@ -1,0 +1,189 @@
+<div class="aer-audit-shell">
+    <!-- PINNED HEADER -->
+    <header class="aer-audit-header">
+        <img class="aer-audit-portrait" src="{{tokenImg}}" alt="{{tokenName}}" />
+        <div class="aer-audit-title-block">
+            <h2>{{tokenName}}</h2>
+            <div class="aer-audit-subtitle">{{itemName}}</div>
+        </div>
+        <span class="aer-audit-badge aer-audit-badge-{{badgeClass}}">{{outcomeBadge}}</span>
+    </header>
+
+    <!-- SCROLLABLE STEP-BY-STEP LEDGER -->
+    <div class="aer-audit-body">
+        <!-- STEP 1: RAW ROLL -->
+        {{#if hasRolled}}
+        <section class="aer-audit-step">
+            <div class="aer-audit-step-head">
+                <span class="aer-step-num">1</span>
+                <span>Base Roll &amp; Dice</span>
+                <span class="aer-step-total">{{baseTotal}}</span>
+            </div>
+            <div class="aer-audit-rows">
+                {{#each rolledInstances}}
+                <div class="aer-audit-row">
+                    <div class="aer-audit-row-main">
+                        <span class="aer-type-tag">{{typeLabel}}</span>
+                        {{#if isPrecision}}<span class="aer-meta-tag">Precision</span>{{/if}}
+                        {{#if isPersistent}}<span class="aer-meta-tag aer-meta-persist">Persistent</span>{{/if}}
+                        <span class="aer-dice-expr">{{formula}} {{#if diceText}}<span class="aer-dice-vals">{{diceText}}</span>{{/if}}</span>
+                    </div>
+                    <span class="aer-audit-val">{{displayTotal}}</span>
+                </div>
+                {{/each}}
+            </div>
+        </section>
+        {{/if}}
+
+        <!-- STEP 2: SAVE SCALING & FILTERING -->
+        <section class="aer-audit-step">
+            <div class="aer-audit-step-head">
+                <span class="aer-step-num">2</span>
+                <span>Save Scaling &amp; Filtering</span>
+                <span class="aer-step-total">{{scaledSubtotal}}</span>
+            </div>
+            <div class="aer-audit-note">{{saveSummary}}</div>
+            {{#if hasScaled}}
+            <div class="aer-audit-rows">
+                {{#each scaledInstances}}
+                <div class="aer-audit-row {{#if skippedReason}}aer-row-muted{{/if}}">
+                    <div class="aer-audit-row-main">
+                        <span class="aer-type-tag">{{finalTypeLabel}}</span>
+                        {{#if wasOverridden}}<span class="aer-meta-tag aer-meta-override">{{rawTypeLabel}} &rarr; {{finalTypeLabel}}</span>{{/if}}
+                        {{#if isPersistent}}<span class="aer-meta-tag aer-meta-persist">Persistent</span>{{/if}}
+                        {{#if skippedReason}}
+                            <span class="aer-audit-reason">{{skippedReason}}</span>
+                        {{else if isPersistent}}
+                            <span class="aer-dice-expr">Condition: {{persistentFormula}}</span>
+                        {{else}}
+                            <span class="aer-dice-expr">{{rawTotal}} &times; {{../multiplier}}</span>
+                        {{/if}}
+                    </div>
+                    <span class="aer-audit-val">
+                        {{#if skippedReason}}0{{else if isPersistent}}Cond.{{else}}{{scaledTotal}}{{/if}}
+                    </span>
+                </div>
+                {{/each}}
+            </div>
+            {{/if}}
+        </section>
+
+        <!-- STEP 3: IWR (IMMUNITIES -> WEAKNESSES -> RESISTANCES) -->
+        {{#if showDefenseSteps}}
+        <section class="aer-audit-step">
+            <div class="aer-audit-step-head">
+                <span class="aer-step-num">3</span>
+                <span>Immunities, Weaknesses &amp; Resistances</span>
+                <span class="aer-step-total">{{afterIwr}}</span>
+            </div>
+            {{#if hasIwr}}
+            <div class="aer-audit-rows">
+                {{#each iwrEntries}}
+                <div class="aer-audit-row">
+                    <div class="aer-audit-row-main">
+                        <span class="aer-iwr-tag aer-iwr-{{category}}">{{categoryLabel}}</span>
+                        <span>{{typeLabel}}</span>
+                    </div>
+                    <span class="aer-audit-val {{#if isIncrease}}aer-val-plus{{else}}aer-val-minus{{/if}}">{{signedDisplay}}</span>
+                </div>
+                {{/each}}
+            </div>
+            {{else}}
+            <div class="aer-audit-empty">No immunities, weaknesses, or resistances triggered.</div>
+            {{/if}}
+        </section>
+        {{/if}}
+
+        <!-- STEP 4: HARDNESS, SHIELDS & EDGE-CASE RECONCILIATION -->
+        {{#if hasModifiersStep}}
+        <section class="aer-audit-step">
+            <div class="aer-audit-step-head">
+                <span class="aer-step-num">4</span>
+                <span>Shields, Hardness &amp; Other Modifiers</span>
+            </div>
+            <div class="aer-audit-rows">
+                {{#each otherUpdates}}
+                <div class="aer-audit-row">
+                    <div class="aer-audit-row-main">
+                        <span class="aer-meta-tag">System</span>
+                        <span>{{label}}</span>
+                    </div>
+                    <span class="aer-audit-val">{{value}}</span>
+                </div>
+                {{/each}}
+                {{#if hasReconciliationDelta}}
+                <div class="aer-audit-row">
+                    <div class="aer-audit-row-main">
+                        <span class="aer-meta-tag aer-meta-warn">Other</span>
+                        <span>Unaccounted System / Rule Delta</span>
+                    </div>
+                    <span class="aer-audit-val {{#if isPositiveDelta}}aer-val-plus{{else}}aer-val-minus{{/if}}">{{reconciliationDisplay}}</span>
+                </div>
+                <div class="aer-audit-hint">Difference between post-IWR math and actual HP/Temp HP change (e.g., Hardness, Shield Block, Spirit Link, or custom Rule Elements).</div>
+                {{/if}}
+                {{#if hasOverkill}}
+                <div class="aer-audit-row aer-row-muted">
+                    <div class="aer-audit-row-main">
+                        <span class="aer-meta-tag">Overkill</span>
+                        <span>Excess damage beyond 0 HP</span>
+                    </div>
+                    <span class="aer-audit-val">{{overkill}}</span>
+                </div>
+                {{/if}}
+            </div>
+        </section>
+        {{/if}}
+
+        <!-- STEP 5: HP POOL APPLICATION -->
+        <section class="aer-audit-step aer-audit-final">
+            <div class="aer-audit-step-head">
+                <span class="aer-step-num">{{finalStepNum}}</span>
+                <span>HP Pool Application</span>
+                <span class="aer-step-total">{{finalSummary}}</span>
+            </div>
+            <div class="aer-audit-rows">
+                {{#if tempChanged}}
+                <div class="aer-audit-row">
+                    <div class="aer-audit-row-main">
+                        <strong>Temp HP</strong>
+                        <span class="aer-dice-expr">{{preTemp}} &rarr; {{postTemp}}</span>
+                    </div>
+                    <span class="aer-audit-val aer-val-temp">{{tempDeltaDisplay}}</span>
+                </div>
+                {{/if}}
+                <div class="aer-audit-row">
+                    <div class="aer-audit-row-main">
+                        <strong>Hit Points</strong>
+                        <span class="aer-dice-expr">{{preHP}} &rarr; {{postHP}} / {{maxHP}}</span>
+                        {{#if isKill}}<span class="aer-meta-tag aer-meta-kill">0 HP</span>{{/if}}
+                    </div>
+                    <span class="aer-audit-val {{#if isHealMode}}aer-val-heal{{else if hpChanged}}aer-val-plus{{/if}}">{{hpDeltaDisplay}}</span>
+                </div>
+            </div>
+        </section>
+
+        <!-- APPLIED CONDITIONS & PERSISTENT EFFECTS -->
+        {{#if hasEffects}}
+        <section class="aer-audit-step">
+            <div class="aer-audit-step-head">
+                <i class="fas fa-sparkles" style="color: var(--aer-accent-purple);"></i>
+                <span>Applied Effects &amp; Conditions</span>
+            </div>
+            <div class="aer-audit-chips">
+                {{#each appliedPersistent}}
+                <span class="aer-chip-condition aer-chip-persist">Persistent: {{formula}} {{type}}</span>
+                {{/each}}
+                {{#each appliedConditions}}
+                {{{this}}}
+                {{/each}}
+            </div>
+        </section>
+        {{/if}}
+    </div>
+
+    <!-- PINNED FOOTER -->
+    <footer class="aer-audit-footer">
+        <span class="aer-audit-hint">Order: Base Roll &rarr; Save Multiplier &rarr; IWR &rarr; Temp HP &rarr; HP</span>
+        <button type="button" class="aer-btn-secondary" data-action="closeAudit">Close</button>
+    </footer>
+</div>

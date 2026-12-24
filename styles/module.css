@@ -104,7 +104,8 @@
 .aoe-easy-resolve-card .aer-receipt-main { display: flex; align-items: center; gap: 6px; justify-content: flex-end; width: 100%; margin-bottom: 3px; }
 .aoe-easy-resolve-card .aer-receipt-text { font-weight: 500; text-shadow: 1px 1px 1px rgba(0,0,0,0.4); }
 .aoe-easy-resolve-card .aer-receipt-chips { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
-.aoe-easy-resolve-card .aer-chip-condition { background: var(--aer-accent-purple-bg); color: var(--aer-accent-purple-text); padding: 2px 6px; border-radius: 4px; font-size: 0.8em; border: 1px solid rgba(155, 89, 182, 0.4); white-space: nowrap; line-height: 1; box-shadow: 0 1px 2px rgba(0,0,0,0.2); }
+.aoe-easy-resolve-card .aer-chip-condition,
+.aer-audit-shell .aer-chip-condition { background: var(--aer-accent-purple-bg); color: var(--aer-accent-purple-text); padding: 2px 6px; border-radius: 4px; font-size: 0.8em; border: 1px solid rgba(155, 89, 182, 0.4); white-space: nowrap; line-height: 1; box-shadow: 0 1px 2px rgba(0,0,0,0.2); }
 
 /* --- CONFIG APP STYLING (APPLICATION V2 FLEX SHELL) --- */
 .window-content:has(.aer-config-shell) {
@@ -537,4 +538,236 @@
 .aer-btn-dashed:hover {
   border-color: var(--aer-accent-purple);
   background: rgba(155, 89, 182, 0.12);
+}
+/* --- RESOLUTION RECEIPT INFO ICON & HOVER LEDGER --- */
+.aoe-easy-resolve-card .aer-info-icon.aer-audit-clickable {
+  cursor: pointer !important;
+  color: var(--aer-accent-purple-text, #d2b4de) !important;
+  transition: transform 0.12s ease, color 0.12s ease;
+}
+.aoe-easy-resolve-card .aer-info-icon.aer-audit-clickable:hover {
+  color: #fff !important;
+  transform: scale(1.15);
+}
+
+.aer-hover-ledger {
+  text-align: left;
+  min-width: 210px;
+  max-width: 290px;
+  font-size: 0.92em;
+  line-height: 1.35;
+}
+.aer-hover-ledger .aer-hl-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+.aer-hover-ledger .aer-hl-label {
+  opacity: 0.78;
+}
+.aer-hover-ledger .aer-hl-val {
+  font-weight: 700;
+  text-align: right;
+}
+.aer-hover-ledger .aer-hl-iwr {
+  margin-top: 3px;
+  padding-left: 8px;
+  border-left: 2px solid rgba(255, 107, 107, 0.55);
+  font-size: 0.92em;
+}
+.aer-hover-ledger .aer-hl-hr {
+  margin: 4px 0;
+  border: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.18);
+}
+.aer-hover-ledger .aer-hl-foot {
+  margin-top: 4px;
+  font-size: 0.82em;
+  opacity: 0.65;
+  font-style: italic;
+}
+
+/* --- DAMAGE AUDIT POP-OUT WINDOW --- */
+.window-content:has(.aer-audit-shell) {
+  padding: 0 !important;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden !important;
+  min-height: 0;
+}
+.aer-audit-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  font-size: 0.93em;
+}
+.aer-audit-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  background: rgba(128, 128, 128, 0.12);
+  border-bottom: 1px solid var(--aer-border);
+}
+.aer-audit-portrait {
+  width: 38px;
+  height: 38px;
+  border-radius: 5px;
+  object-fit: cover;
+  border: 1px solid var(--aer-border);
+  flex-shrink: 0;
+}
+.aer-audit-title-block {
+  flex: 1;
+  min-width: 0;
+}
+.aer-audit-title-block h2 {
+  margin: 0;
+  border: none;
+  font-size: 1.15em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.aer-audit-subtitle {
+  font-size: 0.85em;
+  opacity: 0.75;
+}
+.aer-audit-badge {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.8em;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.aer-audit-badge-criticalSuccess { background: rgba(46, 204, 113, 0.22); border: 1px solid #2ecc71; color: #7dffb3; }
+.aer-audit-badge-success { background: rgba(52, 152, 219, 0.22); border: 1px solid #3498db; color: #7cc7ff; }
+.aer-audit-badge-failure { background: rgba(243, 156, 18, 0.22); border: 1px solid #f39c12; color: #ffd07a; }
+.aer-audit-badge-criticalFailure { background: rgba(231, 76, 60, 0.25); border: 1px solid #e74c3c; color: #ff8a8a; }
+.aer-audit-badge-heal { background: rgba(74, 222, 128, 0.22); border: 1px solid #4ade80; color: #86efac; }
+.aer-audit-badge-neutral { background: rgba(128, 128, 128, 0.22); border: 1px solid var(--aer-border); }
+
+.aer-audit-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  scrollbar-width: thin;
+}
+.aer-audit-step {
+  background: rgba(128, 128, 128, 0.08);
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.aer-audit-final {
+  border-color: rgba(155, 89, 182, 0.45);
+  background: rgba(155, 89, 182, 0.08);
+}
+.aer-audit-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 0.9em;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.22);
+}
+.aer-step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--aer-accent-purple);
+  color: #fff;
+  font-size: 0.8em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.aer-step-total {
+  margin-left: auto;
+  font-family: monospace;
+  font-size: 1em;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.28);
+}
+.aer-audit-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.aer-audit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.9em;
+}
+.aer-audit-row-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.aer-row-muted {
+  opacity: 0.6;
+}
+.aer-type-tag,
+.aer-meta-tag,
+.aer-iwr-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.78em;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.aer-type-tag { background: rgba(128, 128, 128, 0.24); }
+.aer-meta-tag { background: rgba(52, 152, 219, 0.2); color: #7cc7ff; }
+.aer-meta-persist { background: rgba(231, 76, 60, 0.22); color: #ff8a8a; }
+.aer-meta-override { background: rgba(155, 89, 182, 0.25); color: #d2b4de; }
+.aer-meta-warn { background: rgba(241, 196, 15, 0.22); color: #f7dc6f; }
+.aer-meta-kill { background: rgba(231, 76, 60, 0.35); color: #fff; }
+.aer-iwr-weakness { background: rgba(231, 76, 60, 0.24); color: #ff8a8a; }
+.aer-iwr-resistance { background: rgba(52, 152, 219, 0.24); color: #7cc7ff; }
+.aer-iwr-immunity { background: rgba(149, 165, 166, 0.28); color: #dfe6e9; }
+.aer-iwr-other { background: rgba(241, 196, 15, 0.22); color: #f7dc6f; }
+
+.aer-dice-expr { opacity: 0.85; font-family: monospace; font-size: 0.92em; }
+.aer-dice-vals { opacity: 0.7; }
+.aer-audit-val { font-weight: 700; font-family: monospace; white-space: nowrap; }
+.aer-val-plus { color: #ff8a8a; }
+.aer-val-minus { color: #7cc7ff; }
+.aer-val-temp { color: #f7dc6f; }
+.aer-val-heal { color: #4ade80; }
+.aer-audit-note { font-size: 0.86em; opacity: 0.85; }
+.aer-audit-reason { font-size: 0.84em; font-style: italic; opacity: 0.85; }
+.aer-audit-empty { font-size: 0.85em; opacity: 0.65; font-style: italic; }
+.aer-audit-hint { font-size: 0.8em; opacity: 0.68; line-height: 1.25; }
+.aer-audit-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.aer-chip-persist { background: rgba(231, 76, 60, 0.18); border-color: rgba(231, 76, 60, 0.45); color: #ff8a8a; }
+
+.aer-audit-footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  background: rgba(128, 128, 128, 0.1);
+  border-top: 1px solid var(--aer-border);
 }

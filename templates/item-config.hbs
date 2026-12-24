@@ -171,6 +171,7 @@
                             <option value="failOrWorse" {{effect.selFailOrWorse}}>Fail or Worse</option>
                             <option value="failure" {{effect.selF}}>Failure</option>
                             <option value="success" {{effect.selS}}>Success</option>
+                            <option value="successOrWorse" {{effect.selSuccessOrWorse}}>Success or Worse</option>
                             <option value="successOrBetter" {{effect.selSuccessOrBetter}}>Success or Better</option>
                             <option value="criticalSuccess" {{effect.selCS}}>Crit Success</option>
                             <option value="always" {{effect.selAlways}}>Always</option>
@@ -549,6 +550,7 @@
                                 <option value="always" {{#if rule.isAlways}}selected{{/if}}>Always (Passive / Enter)</option>
                                 <option value="criticalSuccess" {{#if rule.isCS}}selected{{/if}}>Crit / Crit Success</option>
                                 <option value="success" {{#if rule.isS}}selected{{/if}}>Hit / Success</option>
+                                <option value="successOrWorse" {{#if rule.isSuccessOrWorse}}selected{{/if}}>Success or Worse</option>
                                 <option value="successOrBetter" {{#if rule.isSuccessOrBetter}}selected{{/if}}>Success or Better</option>
                                 <option value="failure" {{#if rule.isF}}selected{{/if}}>Miss / Failure</option>
                                 <option value="failOrWorse" {{#if rule.isFailOrWorse}}selected{{/if}}>Failure or Worse</option>
