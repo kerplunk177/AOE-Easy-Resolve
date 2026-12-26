@@ -5,6 +5,135 @@ function getSystemFlags(doc) {
     return doc?.flags?.[game.system.id] || doc?.flags?.pf2e || doc?.flags?.sf2e || {};
 }
 
+window.aoeEasyResolvePresets = {};
+window.aoeEasyResolveExternalModules = new Map();
+
+async function loadExperimentalPresets() {
+    let enabled = false;
+    try { enabled = !!game.settings.get(MODULE_ID, "enableExperimentalPresets"); } catch (e) {}
+    if (!enabled) {
+        window.aoeEasyResolvePresets = {};
+        return;
+    }
+    try {
+        const resp = await fetch(`modules/${MODULE_ID}/data/aoe-presets-release.json`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        window.aoeEasyResolvePresets = data?.presets || {};
+        console.log(`AoE Easy Resolve | Loaded ${Object.keys(window.aoeEasyResolvePresets).length} experimental presets.`);
+    } catch (err) {
+        console.error("AoE Easy Resolve | Failed to load experimental preset pack:", err);
+        window.aoeEasyResolvePresets = {};
+    }
+}
+
+function hasUserAoEConfig(doc) {
+    const raw = doc?.flags?.[MODULE_ID];
+    if (!raw || typeof raw !== "object") return false;
+    return Object.keys(raw).some(k => k !== "wizardMode");
+}
+
+function getExternalModuleOverride(doc, slug) {
+    if (!doc) return null;
+
+    for (const [modId, handler] of window.aoeEasyResolveExternalModules.entries()) {
+        if (!game.modules.get(modId)?.active) continue;
+        try {
+            const res = handler(doc, slug);
+            if (res === true) return { claimed: true, flags: {}, sourceModule: modId };
+            if (res && typeof res === "object") return { claimed: true, flags: res, sourceModule: modId };
+        } catch (e) {
+            console.error(`AoE Easy Resolve | External preset handler "${modId}" failed:`, e);
+        }
+    }
+
+    if (isThrallHelperActive()) {
+        const name = doc.name || "";
+        const thrallSlugs = new Set(["harm", "necrotic-bomb", "necrotic-blast"]);
+        const hasThrallFlags = !!(doc.flags?.["necromancer-thrall-helper"] && Object.keys(doc.flags["necromancer-thrall-helper"]).length > 0);
+        if (thrallSlugs.has(slug) || name.includes("Necrotic Bomb") || name.includes("Necrotic Blast") || name === "Harm" || hasThrallFlags) {
+            return { claimed: true, flags: {}, sourceModule: "necromancer-thrall-helper" };
+        }
+    }
+
+    return null;
+}
+
+function getBaseAoEFlags(doc) {
+    if (!doc) return {};
+
+    // Tier 1: Explicit user configuration always takes highest precedence
+    if (hasUserAoEConfig(doc)) {
+        return doc.flags[MODULE_ID];
+    }
+
+    const slug = String(doc.slug || doc.system?.slug || "").trim().toLowerCase();
+
+    // Tier 2: Active companion modules (e.g., Necromancer Thrall Helper) supersede presets
+    const ext = getExternalModuleOverride(doc, slug);
+    if (ext?.claimed) {
+        return { ...ext.flags, _aerSource: "module", _aerSourceModule: ext.sourceModule };
+    }
+
+    // Tier 3: Experimental curated presets (opt-in fallback)
+    let presetsEnabled = false;
+    try { presetsEnabled = !!game.settings.get(MODULE_ID, "enableExperimentalPresets"); } catch (e) {}
+    if (presetsEnabled && slug && window.aoeEasyResolvePresets?.[slug]) {
+        return { ...window.aoeEasyResolvePresets[slug], _aerSource: "preset" };
+    }
+
+    return doc.flags?.[MODULE_ID] || {};
+}
+
+function getEffectiveAoEFlags(originItem, variantId = null) {
+    const base = getBaseAoEFlags(originItem);
+    if (!variantId) return base;
+
+    const rawVariants = Array.isArray(base.variants) ? base.variants : Object.values(base.variants || {});
+    const variant = rawVariants.find(v => v && (v.id === variantId || v.label === variantId));
+    if (!variant) return base;
+
+    const merged = foundry.utils.deepClone(base);
+    const vClone = foundry.utils.deepClone(variant);
+
+    const vDeclaresMode = ("provideTemplate" in vClone) || ("enableMultiTarget" in vClone) || ("tacticalDrawing" in vClone) || !!vClone.templateType;
+    if (vDeclaresMode) {
+        merged.provideTemplate = false;
+        merged.enableMultiTarget = false;
+        merged.tacticalDrawing = false;
+    }
+
+    const baseRules = Array.isArray(base.rules) ? foundry.utils.deepClone(base.rules) : Object.values(foundry.utils.deepClone(base.rules || {}));
+    const varRules = Array.isArray(vClone.rules) ? vClone.rules : Object.values(vClone.rules || {});
+    delete vClone.rules;
+
+    for (const [k, val] of Object.entries(vClone)) {
+        if (val === undefined || k === "id" || k === "label") continue;
+        if ((k === "multipliers" || k === "persistentMultipliers") && val && typeof val === "object") {
+            merged[k] = { ...(merged[k] || {}), ...val };
+        } else {
+            merged[k] = val;
+        }
+    }
+
+    if (vClone.templateType && !("provideTemplate" in vClone) && !merged.enableMultiTarget && !merged.tacticalDrawing) {
+        merged.provideTemplate = true;
+    }
+    if (vClone.baseDamage && !("useCustomDamage" in vClone)) {
+        merged.useCustomDamage = true;
+    }
+    if ((vClone.saveType || vClone.dcType || vClone.saveDC) && !("useOverride" in vClone)) {
+        merged.useOverride = true;
+    }
+    if (base.gmNote && variant.gmNote && base.gmNote !== variant.gmNote) {
+        merged.gmNote = `${base.gmNote} | ${variant.gmNote}`;
+    }
+
+    merged.rules = [...baseRules, ...varRules];
+    merged._variantId = variant.id;
+    merged._variantLabel = variant.label || variant.id;
+    return merged;
+}
 window.aoeEasyResolveCache = null;
 window.aoeEasyResolveQueue = Promise.resolve();
 window.aoeEasyResolveDebounce = {};
@@ -50,18 +179,81 @@ async function handleSocketPayload(data) {
                     dmgTypeOverride: data.dmgType
                 });
 
+            } else if (data.action === "sustainRegionAction") {
+                const targetScene = game.scenes.get(data.sceneId) || canvas.scene;
+                const targetRegion = targetScene?.regions.get(data.regionId);
+                const promptMsg = data.messageId ? game.messages.get(data.messageId) : null;
+
+                if (!targetRegion) {
+                    if (promptMsg) {
+                        await promptMsg.update({
+                            [`flags.${MODULE_ID}.sustainStatus`]: "expired",
+                            content: `<div class="aoe-easy-resolve-card"><div style="text-align:center;color:#888;font-style:italic;">Region is no longer on the canvas.</div></div>`
+                        });
+                    }
+                    return;
+                }
+
+                const rName = targetRegion.getFlag(MODULE_ID, "itemName") || targetRegion.name;
+                if (data.subAction === "dismiss") {
+                    await targetRegion.delete();
+                    if (promptMsg) {
+                        await promptMsg.update({
+                            [`flags.${MODULE_ID}.sustainStatus`]: "dismissed",
+                            content: `<div class="aoe-easy-resolve-card"><div style="text-align:center;"><strong>${rName}</strong> - <span style="color:#ff8a8a;">Dismissed</span> (effects cleared).</div></div>`
+                        });
+                    }
+                } else if (data.subAction === "sustain" || data.subAction === "rescan") {
+                    const roundNum = game.combat?.round ?? "";
+                    if (promptMsg) {
+                        const label = data.subAction === "rescan" ? "Sustained & Re-Scanned" : "Sustained";
+                        await promptMsg.update({
+                            [`flags.${MODULE_ID}.sustainStatus`]: data.subAction,
+                            content: `<div class="aoe-easy-resolve-card"><div style="text-align:center;"><strong>${rName}</strong> - <span style="color:#4ade80;">${label}${roundNum ? ` (Round ${roundNum})` : ""}</span></div></div>`
+                        });
+                    }
+                    if (data.subAction === "rescan") {
+                        const originItem = await resolveOriginUuid(targetRegion.getFlag(MODULE_ID, "originItemUuid"));
+                        await generateTemplateCard(targetRegion, {
+                            variantId: targetRegion.getFlag(MODULE_ID, "variantId") || null,
+                            itemName: `${rName} (Sustained)`,
+                            saveType: targetRegion.getFlag(MODULE_ID, "saveType") || "reflex",
+                            saveDC: targetRegion.getFlag(MODULE_ID, "saveDC") || null,
+                            isBasicSave: targetRegion.getFlag(MODULE_ID, "isBasicSave") ?? true,
+                            originItem: originItem,
+                            hazardDamage: targetRegion.getFlag(MODULE_ID, "hazardDamage") || null,
+                            hazardDuration: targetRegion.getFlag(MODULE_ID, "duration") || null,
+                            originMessageId: null,
+                            castLevel: targetRegion.getFlag(MODULE_ID, "castLevel") || 1
+                        });
+                    }
+                }
+
             } else if (data.action === "updateRegion") {
                 const targetScene = game.scenes.get(data.sceneId);
                 const targetRegion = targetScene?.regions.get(data.regionId);
 
                 if (targetRegion) {
                     const regionUpdates = {
+                        
                         visibility: CONST.REGION_VISIBILITY?.ALWAYS ?? 2,
+                        [`flags.${MODULE_ID}.variantId`]: data.variantId || null,
                         [`flags.${MODULE_ID}.isAoERegion`]: true,
                         [`flags.${MODULE_ID}.originItemUuid`]: data.originItemUuid,
                         [`flags.${MODULE_ID}.persistentRules`]: data.persistentRules,
                         [`flags.${MODULE_ID}.saveDC`]: data.saveDC,
-                        [`flags.${MODULE_ID}.duration`]: data.hazardDuration
+                        [`flags.${MODULE_ID}.saveType`]: data.saveType || "reflex",
+                        [`flags.${MODULE_ID}.isBasicSave`]: data.isBasicSave ?? true,
+                        [`flags.${MODULE_ID}.itemName`]: data.itemName || targetRegion.name,
+                        [`flags.${MODULE_ID}.hazardDamage`]: data.hazardDamage || null,
+                        [`flags.${MODULE_ID}.castLevel`]: data.castLevel || 1,
+                        [`flags.${MODULE_ID}.duration`]: data.hazardDuration,
+                        [`flags.${MODULE_ID}.isSustained`]: !!data.isSustained,
+                        [`flags.${MODULE_ID}.sustainRetrigger`]: !!data.sustainRetrigger,
+                        [`flags.${MODULE_ID}.casterActorId`]: data.casterActorId || null,
+                        [`flags.${MODULE_ID}.casterUserId`]: data.casterUserId || null,
+                        [`flags.${MODULE_ID}.spawnRound`]: targetRegion.getFlag(MODULE_ID, "spawnRound") ?? game.combat?.round,
+                        [`flags.${MODULE_ID}.spawnTurn`]: targetRegion.getFlag(MODULE_ID, "spawnTurn") ?? game.combat?.turn
                     };
                     if (data.userColor) regionUpdates.color = data.userColor;
                     if (data.elevation) regionUpdates.elevation = data.elevation;
@@ -186,7 +378,10 @@ function startTacticalStampMode(originDoc, flags, castLevel = 1) {
                 highlightMode: "coverage",
                 shapes: shapes,
                 elevation: { bottom: -1000, top: 1000 },
-                flags: { [game.system.id]: { origin: { uuid: originDoc?.uuid, castLevel: castLevel } } }
+                flags: {
+                    [game.system.id]: { origin: { uuid: originDoc?.uuid, castLevel: castLevel } },
+                    ...(flags._variantId ? { [MODULE_ID]: { variantId: flags._variantId } } : {})
+                }
             }]);
         } else {
             ui.notifications.warn("AoE Easy Resolve | Stamping cancelled (no squares placed).");
@@ -323,6 +518,21 @@ const AER_AGENT_ALIASES = {
         grab: "grabbed", restrain: "restrained", immobilize: "immobilized",
         enfeeble: "enfeebled", paralyze: "paralyzed", flee: "fleeing",
         fascinate: "fascinated", clumsy: "clumsy", prone: "prone"
+    },
+    moveDirection: {
+        push: "push", away: "push", knockback: "push", shove: "push",
+        pull: "pull", toward: "pull", towards: "pull", drag: "pull"
+    },
+    durationUnit: {
+        round: "rounds", rounds: "rounds",
+        minute: "minutes", minutes: "minutes",
+        hour: "hours", hours: "hours",
+        day: "days", days: "days",
+        unlimited: "unlimited", permanent: "unlimited"
+    },
+    durationExpiry: {
+        "turn-start": "turn-start", start: "turn-start", turnstart: "turn-start",
+        "turn-end": "turn-end", end: "turn-end", turnend: "turn-end"
     }
 };
 
@@ -397,11 +607,21 @@ async function resolveConditionReference(rawInput) {
 
 function getAgentSchema() {
     const cm = getSystemConditionManager();
+    
     const conditionSlugs = cm?.conditionsSlugs
         ? Array.from(cm.conditionsSlugs).sort()
         : ["blinded", "clumsy", "dazzled", "deafened", "enfeebled", "fascinated", "fleeing", "frightened", "grabbed", "immobilized", "off-guard", "paralyzed", "prone", "restrained", "sickened", "slowed", "stunned", "suppressed"];
 
     return {
+        supportedEngineFeatures: [
+            "custom_effect_item",
+            "sustain_move_zone",
+            "forced_movement",
+            "outcome_gated_persistent_damage",
+            "gm_note",
+            "outcome_note",
+            "multi_variant_ability"
+        ],
         module: MODULE_ID,
         system: game.system.id,
         notes: [
@@ -411,6 +631,9 @@ function getAgentSchema() {
             "AI-authored rules are stored with isWizardRule: false so saving the Wizard UI never overwrites them."
         ],
         fields: {
+            persistentMultipliers: "{ criticalSuccess, success, failure, criticalFailure } - Multipliers for native persistent damage instances (default for basic saves: '0' / '0' / '1' / '2').",
+            isSustained: "boolean - Prompts the caster on their turn to Sustain or Dismiss the Region; dismissing strips linked effects.",
+            sustainRetrigger: "boolean - Adds a 'Sustain & Re-Scan' button to re-trigger saves after moving a sustained zone.",
             provideTemplate: "boolean - Show a template placement button on chat cards (mutually exclusive with enableMultiTarget / tacticalDrawing).",
             templateType: { type: "enum", values: ["circle", "cone", "ray", "emanation"], aliases: { burst: "circle", line: "ray" } },
             templateDistance: "number (feet, e.g. 15, 20, 30).",
@@ -437,14 +660,57 @@ function getAgentSchema() {
             terrainEffect: { type: "enum", values: ["none", "difficult", "greater"] },
             enemyBaseEffect: { type: "enum", values: ["standard", "heal", "immune"] },
             allyBaseEffect: { type: "enum", values: ["standard", "heal", "immune"] },
-            ignoreAoE: "boolean - Completely disable AoE Easy Resolve on this item."
+            ignoreAoE: "boolean - Completely disable AoE Easy Resolve on this item.",
+            gmNote: "string - Card-level GM/caster reminder banner shown on the save card and Resolution Summary for secondary narrative mechanics, manual triggers, or multi-stage tracking.",
+            variants: "Array<Variant> - Distinct selectable modes for multi-option spells/weapons (e.g., Draconic Fury, Chromatic Wall). 1-3 variants paint as buttons on the cast card; 4+ paint as a dropdown + Use button."
         },
         ruleOperations: {
             addRules: "Array<Rule> - Appends rules (deduplicates/updates matching context+outcome+conditionUuid+alliance+trait).",
             removeRules: "Array<{ index?: number, context?: string, outcome?: string, conditionUuid?: string }>",
             replaceRules: "Array<Rule> - Replaces all manual rules (use only when explicitly resetting rules)."
         },
+        variantOperations: {
+            addVariants: "Array<Variant> - Adds or updates variants matched by id/label without wiping other variants.",
+            removeVariants: "Array<string> - Removes variants by id or label.",
+            replaceVariants: "Array<Variant> - Replaces the entire variants array."
+        },
+        variantSchema: {
+            id: "string - Stable slug (auto-generated from label if omitted).",
+            label: "string (required) - Button / dropdown display name (e.g. 'Fire Cone', 'Red Wall').",
+            provideTemplate: "boolean",
+            templateType: ["circle", "cone", "ray", "emanation"],
+            templateDistance: "number (feet)",
+            enableMultiTarget: "boolean",
+            tacticalDrawing: "boolean",
+            tacticalBlocks: "number | ''",
+            excludeCaster: "boolean",
+            zoneHeight: "number | ''",
+            useCustomColor: "boolean",
+            customColor: "string (hex)",
+            noSave: "boolean - True if this variant applies automatically with no save.",
+            useOverride: "boolean",
+            isBasicSave: "boolean",
+            saveType: ["fortitude", "reflex", "will"],
+            dcType: ["custom", "highest", "class", "spell"],
+            saveDC: "number | ''",
+            multipliers: "{ criticalSuccess, success, failure, criticalFailure }",
+            persistentMultipliers: "{ criticalSuccess, success, failure, criticalFailure }",
+            useCustomDamage: "boolean",
+            baseDamage: "string",
+            scaleDamage: "string",
+            scaleMode: ["none", "spellRank", "cantrip", "actorLevel"],
+            isAreaDamage: "boolean",
+            hazardDuration: "number | ''",
+            isSustained: "boolean",
+            sustainRetrigger: "boolean",
+            terrainEffect: ["none", "difficult", "greater"],
+            enemyBaseEffect: ["standard", "heal", "immune"],
+            allyBaseEffect: ["standard", "heal", "immune"],
+            gmNote: "string",
+            rules: "Array<Rule> - Variant-specific rules (merged with base item rules when this variant is cast)."
+        },
         ruleSchema: {
+            
             context: ["save", "reactiveSave", "attack", "tokenEnter", "tokenExit", "tokenMove", "turnStart", "turnEnd"],
             outcome: ["always", "criticalSuccess", "success", "successOrBetter", "successOrWorse", "failure", "failOrWorse", "criticalFailure"],
             alliance: ["all", "enemy", "ally"],
@@ -455,7 +721,19 @@ function getAgentSchema() {
             damageFormula: "string - Optional bonus damage formula.",
             damageType: "string - Optional damage type for bonus damage.",
             removeOnExit: "boolean - Remove condition when token leaves Region.",
-            promptSave: "boolean - Trigger a reactive save card on Region event."
+            promptSave: "boolean - Trigger a reactive save card on Region event.",
+            isPersistent: "boolean - When true, damageFormula applies a native persistent-damage condition to each matching target instead of rolling instant chat damage.",
+            persistentDC: "number - Flat check DC for persistent damage (default 15).",
+            customEffect: {
+                description: "Synthesize a native PF2e/SF2e Effect item with Rule Elements when no standard condition slug exists.",
+                name: "string (required)",
+                descriptionText: "string (field key: 'description')",
+                img: "string (optional icon path)",
+                duration: "{ value: number, unit: 'rounds'|'minutes'|'hours'|'days'|'unlimited', expiry: 'turn-start'|'turn-end' }",
+                rules: `Array<RuleElement> - Allowed keys: ${Array.from(AER_ALLOWED_RULE_KEYS).join(", ")}`
+            },
+            forcedMovement: "{ direction: 'push' | 'pull', distance: number (feet, e.g. 5, 10, 15) } - Respects the world allowTokenMovement setting; shows a manual chip if disabled.",
+            note: "string - Outcome-gated reminder chip shown on matching targets' Resolution Summary rows and audit sheets (use for multi-day diseases, narrative riders, or manual conditions)."
         },
         damageTypes: getSystemDamageTypeKeys(),
         conditionSlugs
@@ -553,6 +831,44 @@ async function normalizeAgentRule(rawRule, warnings) {
         warnings.push(`Damage type "${dmgTypeRaw}" is not in system damageTypes.`);
     }
 
+    let customEffect = null;
+    if (rawRule.customEffect && typeof rawRule.customEffect === "object" && rawRule.customEffect.name) {
+        const ce = rawRule.customEffect;
+        const dur = ce.duration || {};
+        const unit = normalizeEnum(AER_AGENT_ALIASES.durationUnit, dur.unit, "rounds");
+        const expiry = normalizeEnum(AER_AGENT_ALIASES.durationExpiry, dur.expiry, "turn-end");
+        const val = unit === "unlimited" ? -1 : (dur.value !== undefined && dur.value !== "" ? Number(dur.value) : 1);
+
+        const cleanRe = [];
+        if (Array.isArray(ce.rules)) {
+            for (const re of ce.rules) {
+                if (re && typeof re === "object" && AER_ALLOWED_RULE_KEYS.has(re.key)) {
+                    cleanRe.push(re);
+                } else if (re?.key) {
+                    warnings.push(`Rejected unsupported customEffect Rule Element key "${re.key}".`);
+                }
+            }
+        }
+        customEffect = {
+            name: String(ce.name).trim(),
+            description: ce.description ? String(ce.description).trim() : "",
+            ...(ce.img ? { img: String(ce.img).trim() } : {}),
+            duration: { value: isNaN(val) ? 1 : val, unit, expiry },
+            rules: cleanRe
+        };
+    }
+
+    let forcedMovement = null;
+    if (rawRule.forcedMovement && typeof rawRule.forcedMovement === "object") {
+        const dir = normalizeEnum(AER_AGENT_ALIASES.moveDirection, rawRule.forcedMovement.direction);
+        const dist = Number(rawRule.forcedMovement.distance);
+        if (dir && !isNaN(dist) && dist > 0) {
+            forcedMovement = { direction: dir, distance: dist };
+        } else {
+            warnings.push(`Ignored invalid forcedMovement payload: ${JSON.stringify(rawRule.forcedMovement)}.`);
+        }
+    }
+
     return {
         context,
         outcome,
@@ -563,10 +879,137 @@ async function normalizeAgentRule(rawRule, warnings) {
         conditionDuration: rawRule.conditionDuration !== undefined && rawRule.conditionDuration !== null && rawRule.conditionDuration !== "" ? Number(rawRule.conditionDuration) : "",
         damageFormula: rawRule.damageFormula ? String(rawRule.damageFormula).trim() : "",
         damageType: dmgTypeRaw,
+        isPersistent: !!rawRule.isPersistent,
+        persistentDC: rawRule.persistentDC !== undefined && rawRule.persistentDC !== null && rawRule.persistentDC !== "" ? Number(rawRule.persistentDC) : "",
+        ...(customEffect ? { customEffect } : {}),
+        ...(forcedMovement ? { forcedMovement } : {}),
+        note: rawRule.note ? String(rawRule.note).trim() : "",
         removeOnExit: !!rawRule.removeOnExit,
         promptSave: !!rawRule.promptSave,
         isWizardRule: false
     };
+}
+
+async function normalizeAgentVariant(rawVar, warnings, errors) {
+    if (!rawVar || typeof rawVar !== "object") {
+        errors.push("Each variant must be an object.");
+        return null;
+    }
+    const label = String(rawVar.label || rawVar.name || rawVar.id || "").trim();
+    if (!label) {
+        errors.push("Variant is missing required 'label'.");
+        return null;
+    }
+    const rawId = String(rawVar.id || label).trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const out = { id: rawId || "variant", label };
+
+    if ("provideTemplate" in rawVar) out.provideTemplate = !!rawVar.provideTemplate;
+    if ("enableMultiTarget" in rawVar) out.enableMultiTarget = !!rawVar.enableMultiTarget;
+    if ("tacticalDrawing" in rawVar) out.tacticalDrawing = !!rawVar.tacticalDrawing;
+    if ("templateType" in rawVar) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.templateType, rawVar.templateType);
+        if (!mapped) errors.push(`Variant "${label}": invalid templateType "${rawVar.templateType}".`);
+        else {
+            out.templateType = mapped;
+            if (!("provideTemplate" in rawVar) && !out.enableMultiTarget && !out.tacticalDrawing) out.provideTemplate = true;
+        }
+    }
+    if ("templateDistance" in rawVar) {
+        const dist = Number(rawVar.templateDistance);
+        if (isNaN(dist) || dist <= 0) errors.push(`Variant "${label}": invalid templateDistance "${rawVar.templateDistance}".`);
+        else out.templateDistance = dist;
+    }
+    if ("tacticalBlocks" in rawVar) out.tacticalBlocks = rawVar.tacticalBlocks === "" || rawVar.tacticalBlocks === null ? "" : Number(rawVar.tacticalBlocks);
+    if ("excludeCaster" in rawVar) out.excludeCaster = !!rawVar.excludeCaster;
+    if ("zoneHeight" in rawVar) out.zoneHeight = rawVar.zoneHeight === "" || rawVar.zoneHeight === null ? "" : Number(rawVar.zoneHeight);
+    if ("useCustomColor" in rawVar) out.useCustomColor = !!rawVar.useCustomColor;
+    if ("customColor" in rawVar) {
+        out.customColor = String(rawVar.customColor);
+        if (!("useCustomColor" in rawVar)) out.useCustomColor = true;
+    }
+
+    if ("noSave" in rawVar) out.noSave = !!rawVar.noSave;
+    if ("useOverride" in rawVar) out.useOverride = !!rawVar.useOverride;
+    if ("isBasicSave" in rawVar) out.isBasicSave = !!rawVar.isBasicSave;
+    if ("saveType" in rawVar) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.saveType, rawVar.saveType);
+        if (!mapped) errors.push(`Variant "${label}": invalid saveType "${rawVar.saveType}".`);
+        else {
+            out.saveType = mapped;
+            if (!("useOverride" in rawVar)) out.useOverride = true;
+        }
+    }
+    if ("dcType" in rawVar) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.dcType, rawVar.dcType);
+        if (!mapped) errors.push(`Variant "${label}": invalid dcType "${rawVar.dcType}".`);
+        else {
+            out.dcType = mapped;
+            if (!("useOverride" in rawVar)) out.useOverride = true;
+        }
+    }
+    if ("saveDC" in rawVar) {
+        out.saveDC = rawVar.saveDC === "" || rawVar.saveDC === null ? "" : Number(rawVar.saveDC);
+        if (out.saveDC !== "" && !("dcType" in rawVar)) out.dcType = "custom";
+        if (out.saveDC !== "" && !("useOverride" in rawVar)) out.useOverride = true;
+    }
+    if (rawVar.multipliers && typeof rawVar.multipliers === "object") {
+        out.multipliers = {};
+        for (const k of ["criticalSuccess", "success", "failure", "criticalFailure"]) {
+            if (k in rawVar.multipliers) out.multipliers[k] = String(rawVar.multipliers[k]);
+        }
+    }
+    if (rawVar.persistentMultipliers && typeof rawVar.persistentMultipliers === "object") {
+        out.persistentMultipliers = {};
+        for (const k of ["criticalSuccess", "success", "failure", "criticalFailure"]) {
+            if (k in rawVar.persistentMultipliers) out.persistentMultipliers[k] = String(rawVar.persistentMultipliers[k]);
+        }
+    }
+
+    if ("useCustomDamage" in rawVar) out.useCustomDamage = !!rawVar.useCustomDamage;
+    if ("baseDamage" in rawVar) {
+        out.baseDamage = String(rawVar.baseDamage || "").trim();
+        if (!("useCustomDamage" in rawVar) && out.baseDamage) out.useCustomDamage = true;
+    }
+    if ("scaleDamage" in rawVar) out.scaleDamage = String(rawVar.scaleDamage || "").trim();
+    if ("scaleMode" in rawVar) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.scaleMode, rawVar.scaleMode);
+        if (!mapped) errors.push(`Variant "${label}": invalid scaleMode "${rawVar.scaleMode}".`);
+        else out.scaleMode = mapped;
+    }
+    if ("isAreaDamage" in rawVar) out.isAreaDamage = !!rawVar.isAreaDamage;
+
+    if ("hazardDuration" in rawVar) out.hazardDuration = rawVar.hazardDuration === "" || rawVar.hazardDuration === null ? "" : Number(rawVar.hazardDuration);
+    if ("isSustained" in rawVar) out.isSustained = !!rawVar.isSustained;
+    if ("sustainRetrigger" in rawVar) {
+        out.sustainRetrigger = !!rawVar.sustainRetrigger;
+        if (out.sustainRetrigger && !("isSustained" in rawVar)) out.isSustained = true;
+    }
+    if ("terrainEffect" in rawVar) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.terrainEffect, rawVar.terrainEffect);
+        if (!mapped) errors.push(`Variant "${label}": invalid terrainEffect "${rawVar.terrainEffect}".`);
+        else out.terrainEffect = mapped;
+    }
+    if ("enemyBaseEffect" in rawVar) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.baseEffect, rawVar.enemyBaseEffect);
+        if (!mapped) errors.push(`Variant "${label}": invalid enemyBaseEffect "${rawVar.enemyBaseEffect}".`);
+        else out.enemyBaseEffect = mapped;
+    }
+    if ("allyBaseEffect" in rawVar) {
+        const mapped = normalizeEnum(AER_AGENT_ALIASES.baseEffect, rawVar.allyBaseEffect);
+        if (!mapped) errors.push(`Variant "${label}": invalid allyBaseEffect "${rawVar.allyBaseEffect}".`);
+        else out.allyBaseEffect = mapped;
+    }
+    if ("gmNote" in rawVar) out.gmNote = String(rawVar.gmNote || "").trim();
+
+    const rawVarRules = Array.isArray(rawVar.rules) ? rawVar.rules : (Array.isArray(rawVar.addRules) ? rawVar.addRules : null);
+    if (rawVarRules) {
+        out.rules = [];
+        for (const r of rawVarRules) {
+            out.rules.push(await normalizeAgentRule(r, warnings));
+        }
+    }
+
+    return out;
 }
 
 async function configureItemViaAgent(docOrUuid, patch = {}, { dryRun = true } = {}) {
@@ -652,6 +1095,15 @@ async function configureItemViaAgent(docOrUuid, patch = {}, { dryRun = true } = 
             if (k in patch.multipliers) next.multipliers[k] = String(patch.multipliers[k]);
         }
     }
+    if (patch.persistentMultipliers && typeof patch.persistentMultipliers === "object") {
+        next.persistentMultipliers = {
+            criticalSuccess: "0", success: "0", failure: "1", criticalFailure: "2",
+            ...(next.persistentMultipliers || {})
+        };
+        for (const k of ["criticalSuccess", "success", "failure", "criticalFailure"]) {
+            if (k in patch.persistentMultipliers) next.persistentMultipliers[k] = String(patch.persistentMultipliers[k]);
+        }
+    }
 
     // 3. Damage overrides
     if ("useCustomDamage" in patch) next.useCustomDamage = !!patch.useCustomDamage;
@@ -682,6 +1134,11 @@ async function configureItemViaAgent(docOrUuid, patch = {}, { dryRun = true } = 
 
     // 4. Environment, alliance & disable switch
     if ("hazardDuration" in patch) next.hazardDuration = patch.hazardDuration === "" || patch.hazardDuration === null ? "" : Number(patch.hazardDuration);
+    if ("isSustained" in patch) next.isSustained = !!patch.isSustained;
+    if ("sustainRetrigger" in patch) {
+        next.sustainRetrigger = !!patch.sustainRetrigger;
+        if (next.sustainRetrigger && !("isSustained" in patch)) next.isSustained = true;
+    }
     if ("terrainEffect" in patch) {
         const mapped = normalizeEnum(AER_AGENT_ALIASES.terrainEffect, patch.terrainEffect);
         if (!mapped) errors.push(`Invalid terrainEffect "${patch.terrainEffect}".`);
@@ -698,6 +1155,7 @@ async function configureItemViaAgent(docOrUuid, patch = {}, { dryRun = true } = 
         else next.allyBaseEffect = mapped;
     }
     if ("ignoreAoE" in patch) next.ignoreAoE = !!patch.ignoreAoE;
+    if ("gmNote" in patch) next.gmNote = String(patch.gmNote || "").trim();
 
     // 5. Rules mutations (safe add/remove/replace)
     if (Array.isArray(patch.replaceRules)) {
@@ -735,7 +1193,11 @@ async function configureItemViaAgent(docOrUuid, patch = {}, { dryRun = true } = 
                 r.conditionUuid === rule.conditionUuid &&
                 r.alliance === rule.alliance &&
                 (r.trait || "") === (rule.trait || "") &&
-                (r.damageFormula || "") === (rule.damageFormula || "")
+                (r.damageFormula || "") === (rule.damageFormula || "") &&
+                !!r.isPersistent === !!rule.isPersistent &&
+                (r.customEffect?.name || "") === (rule.customEffect?.name || "") &&
+                JSON.stringify(r.forcedMovement || null) === JSON.stringify(rule.forcedMovement || null) &&
+                (r.note || "") === (rule.note || "")
             );
             if (dupIdx >= 0) {
                 manualRules[dupIdx] = rule;
@@ -748,6 +1210,44 @@ async function configureItemViaAgent(docOrUuid, patch = {}, { dryRun = true } = 
 
     if (patch.replaceRules || patch.removeRules || patch.addRules) {
         next.rules = [...manualRules, ...wizardRules];
+    }
+
+    // 5B. Variants mutations (replace / remove / add)
+    let variants = Array.isArray(existing.variants)
+        ? foundry.utils.deepClone(existing.variants)
+        : Object.values(foundry.utils.deepClone(existing.variants || {}));
+    let variantsTouched = false;
+
+    const incomingReplace = Array.isArray(patch.replaceVariants) ? patch.replaceVariants : (Array.isArray(patch.variants) ? patch.variants : null);
+    if (incomingReplace) {
+        variants = [];
+        for (const rv of incomingReplace) {
+            const norm = await normalizeAgentVariant(rv, warnings, errors);
+            if (norm) variants.push(norm);
+        }
+        variantsTouched = true;
+    }
+    if (Array.isArray(patch.removeVariants)) {
+        const removeSet = new Set(patch.removeVariants.map(s => String(s).trim().toLowerCase()));
+        variants = variants.filter(v => !removeSet.has(String(v.id || "").toLowerCase()) && !removeSet.has(String(v.label || "").toLowerCase()));
+        variantsTouched = true;
+    }
+    if (Array.isArray(patch.addVariants)) {
+        for (const rv of patch.addVariants) {
+            const norm = await normalizeAgentVariant(rv, warnings, errors);
+            if (!norm) continue;
+            const dupIdx = variants.findIndex(v => v.id === norm.id || String(v.label).toLowerCase() === norm.label.toLowerCase());
+            if (dupIdx >= 0) {
+                variants[dupIdx] = norm;
+                warnings.push(`Updated existing variant "${norm.label}" instead of duplicating.`);
+            } else {
+                variants.push(norm);
+            }
+        }
+        variantsTouched = true;
+    }
+    if (variantsTouched) {
+        next.variants = variants;
     }
 
     if (errors.length > 0) {
@@ -844,6 +1344,15 @@ Hooks.once("setup", () => {
             this.interceptors[hookName].sort((a, b) => b.priority - a.priority);
         },
 
+        registerExternalPresetHandler: function(moduleId, handlerFn) {
+            if (!moduleId || typeof handlerFn !== "function") return;
+            window.aoeEasyResolveExternalModules.set(moduleId, handlerFn);
+        },
+
+        getEffectiveFlags: function(doc, variantId = null) {
+            return getEffectiveAoEFlags(doc, variantId);
+        },
+
         runInterceptors: async function(hookName, payload) {
             if (!this.interceptors[hookName] || this.interceptors[hookName].length === 0) return payload;
             let currentPayload = payload;
@@ -925,7 +1434,7 @@ Hooks.once("setup", () => {
                         if (!isBomb && !isHarm && !hasNativeMastery) {
                             const itemTraits = originItem?.system?.traits?.value || [];
                             const isHealingTrait = itemTraits.includes("healing");
-                            const aoeFlags = originItem?.flags?.[MODULE_ID] || {};
+                            const aoeFlags = getEffectiveAoEFlags(originItem, aoeData.variantId);
                             const enemyBaseEffect = aoeFlags.enemyBaseEffect || "standard";
                             const allyBaseEffect = aoeFlags.allyBaseEffect || "standard";
                             const casterAlliance = originItem?.actor?.alliance || "party";
@@ -1104,7 +1613,16 @@ Hooks.once("setup", () => {
             const originItem = await resolveOriginUuid(originItemUuid);
             if (!originItem) return;
             
-            await executeEffectRules([{ actor: tokenDoc.actor, id: tokenDoc.id, document: tokenDoc }], moduleContext, "always", originItem, originItem.actor, regionDoc);
+            const variantId = regionDoc.getFlag(MODULE_ID, "variantId") || null;
+            await executeEffectRules(
+                [{ actor: tokenDoc.actor, id: tokenDoc.id, document: tokenDoc }],
+                moduleContext,
+                "always",
+                originItem,
+                originItem.actor,
+                regionDoc,
+                { variantId, originPoint: getRegionOriginPoint(regionDoc, originItem) }
+            );
         },
 
         agent: {
@@ -1663,6 +2181,7 @@ async function renderAoEChatCard(aoeData, isGM = game.user.isGM) {
         saveDC: aoeData.saveDC,
         noSave: !!aoeData.noSave,
         pendingReview: !!aoeData.pendingReview,
+        gmNote: aoeData.gmNote || null,
         templateId: aoeData.templateId || null,
         damageTotal: aoeData.damageTotal !== undefined ? aoeData.damageTotal : null,
         damageBreakdown: aoeData.damageBreakdown ?? null,
@@ -1672,8 +2191,9 @@ async function renderAoEChatCard(aoeData, isGM = game.user.isGM) {
     });
 }
 
-async function generateReactiveSaveCard(tokenDoc, originItem, regionDoc, customHazardDamage = null) {
-    const flags = originItem.flags?.[MODULE_ID] || {};
+async function generateReactiveSaveCard(tokenDoc, originItem, regionDoc, customHazardDamage = null, variantId = null) {
+    const resolvedVariantId = variantId || regionDoc?.getFlag(MODULE_ID, "variantId") || null;
+    const flags = getEffectiveAoEFlags(originItem, resolvedVariantId);
     const regionFlags = regionDoc?.flags?.[MODULE_ID] || {};
 
     let saveType = flags.useOverride ? flags.saveType : originItem.system?.defense?.save?.statistic;
@@ -1720,6 +2240,7 @@ async function generateReactiveSaveCard(tokenDoc, originItem, regionDoc, customH
         flags: {
             [MODULE_ID]: {
                 itemUuid: originItem.uuid, 
+                variantId: resolvedVariantId,
                 itemName: hazardName,
                 saveType: saveType, 
                 saveDC: saveDC, 
@@ -1733,10 +2254,207 @@ async function generateReactiveSaveCard(tokenDoc, originItem, regionDoc, customH
     });
 }
 
+const AER_ALLOWED_RULE_KEYS = new Set([
+    "FlatModifier", "Note", "RollOption", "GrantItem",
+    "Resistance", "Weakness", "Immunity", "DamageDice",
+    "AdjustDegreeOfSuccess", "BaseSpeed", "Sense", "TokenEffectIcon"
+]);
+
+function getRegionOriginPoint(doc, originItem = null) {
+    if (doc?.documentName === "Region") {
+        const s = doc.shapes?.[0];
+        if (s && Number.isFinite(s.x) && Number.isFinite(s.y)) {
+            if (s.type === "rectangle" && Number.isFinite(s.width) && Number.isFinite(s.height)) {
+                return { x: s.x + s.width / 2, y: s.y + s.height / 2 };
+            }
+            return { x: s.x, y: s.y };
+        }
+        const regionObj = doc.object || canvas.regions?.get(doc.id);
+        if (regionObj?.center && Number.isFinite(regionObj.center.x) && Number.isFinite(regionObj.center.y)) {
+            return { x: regionObj.center.x, y: regionObj.center.y };
+        }
+    }
+    const casterToken = originItem?.actor?.getActiveTokens?.()?.[0];
+    if (casterToken?.center) {
+        return { x: casterToken.center.x, y: casterToken.center.y };
+    }
+    return null;
+}
+
+function buildCustomEffectItemData(customEffect, originItem, regionDoc = null, linkToRegion = false) {
+    const validRules = Array.isArray(customEffect.rules)
+        ? customEffect.rules.filter(r => r && typeof r === "object" && AER_ALLOWED_RULE_KEYS.has(r.key))
+        : [];
+
+    const durObj = customEffect.duration || {};
+    const rawVal = durObj.value !== undefined && durObj.value !== null && durObj.value !== "" ? Number(durObj.value) : 1;
+    const validUnits = ["rounds", "minutes", "hours", "days", "unlimited"];
+    const unit = validUnits.includes(durObj.unit) ? durObj.unit : "rounds";
+    const expiry = durObj.expiry === "turn-start" ? "turn-start" : "turn-end";
+
+    const itemData = {
+        name: customEffect.name || `Effect: ${originItem?.name || "AoE"}`,
+        type: "effect",
+        img: customEffect.img || originItem?.img || `systems/${game.system.id}/icons/default-icons/effect.svg`,
+        system: {
+            level: { value: originItem?.system?.level?.value || 1 },
+            description: { value: customEffect.description ? `<p>${customEffect.description}</p>` : "" },
+            duration: {
+                value: unit === "unlimited" ? -1 : (isNaN(rawVal) ? 1 : rawVal),
+                unit: unit,
+                expiry: expiry,
+                sustained: false
+            },
+            rules: foundry.utils.deepClone(validRules)
+        }
+    };
+
+    if (regionDoc && linkToRegion) {
+        itemData.flags = { [MODULE_ID]: { originRegion: regionDoc.id } };
+    }
+    return itemData;
+}
+
+async function applyForcedMovement(tokenPlaceable, originPoint, direction, distanceFt) {
+    const reqFeet = Math.max(0, Number(distanceFt) || 0);
+    const dir = direction === "pull" ? "pull" : "push";
+    if (reqFeet <= 0) return { moved: false, reason: "zero", requestedFeet: 0, movedFeet: 0, direction: dir };
+
+    if (!game.settings.get(MODULE_ID, "allowTokenMovement")) {
+        return { moved: false, reason: "disabled", requestedFeet: reqFeet, movedFeet: 0, direction: dir };
+    }
+    if (!originPoint || !Number.isFinite(originPoint.x) || !Number.isFinite(originPoint.y)) {
+        return { moved: false, reason: "noOrigin", requestedFeet: reqFeet, movedFeet: 0, direction: dir };
+    }
+
+    const tokenDoc = tokenPlaceable.document || tokenPlaceable;
+    const tokenObj = tokenPlaceable.center ? tokenPlaceable : canvas.tokens?.get(tokenDoc.id);
+    if (!tokenObj || !tokenDoc) return { moved: false, reason: "noToken", requestedFeet: reqFeet, movedFeet: 0, direction: dir };
+
+    const gridSize = canvas.dimensions?.size || 100;
+    const gridDist = canvas.scene?.grid?.distance || 5;
+    const totalSteps = Math.floor(reqFeet / gridDist);
+    if (totalSteps <= 0) return { moved: false, reason: "zero", requestedFeet: reqFeet, movedFeet: 0, direction: dir };
+
+    const startX = tokenDoc.x;
+    const startY = tokenDoc.y;
+    const wPx = (tokenDoc.width || 1) * gridSize;
+    const hPx = (tokenDoc.height || 1) * gridSize;
+    const halfW = wPx / 2;
+    const halfH = hPx / 2;
+    const startCx = startX + halfW;
+    const startCy = startY + halfH;
+
+    let dx = startCx - originPoint.x;
+    let dy = startCy - originPoint.y;
+    if (dir === "pull") { dx = -dx; dy = -dy; }
+
+    const distToOrigin = Math.hypot(dx, dy);
+    if (distToOrigin < 1) {
+        return { moved: false, reason: "atOrigin", requestedFeet: reqFeet, movedFeet: 0, direction: dir };
+    }
+
+    const ux = dx / distToOrigin;
+    const uy = dy / distToOrigin;
+
+    const myElev = tokenDoc.elevation ?? 0;
+    const myLevel = tokenDoc.level || null;
+    const blockingTokens = canvas.tokens.placeables.filter(other => {
+        if (other.id === tokenDoc.id) return false;
+        if (other.document.hidden) return false;
+        if (["loot", "party"].includes(other.actor?.type)) return false;
+        if (other.actor?.isDead || (other.actor?.system?.attributes?.hp?.value ?? 1) <= 0) return false;
+        if (myLevel && other.document.level && other.document.level !== myLevel) return false;
+        if (Math.abs((other.document.elevation ?? 0) - myElev) >= 5) return false;
+        return true;
+    });
+
+    let curX = startX;
+    let curY = startY;
+    let movedSteps = 0;
+    let stoppedBy = null;
+
+    for (let s = 1; s <= totalSteps; s++) {
+        const desiredX = startX + ux * gridSize * s;
+        const desiredY = startY + uy * gridSize * s;
+        const nextX = Math.round(desiredX / gridSize) * gridSize;
+        const nextY = Math.round(desiredY / gridSize) * gridSize;
+
+        if (nextX === curX && nextY === curY) continue;
+
+        const curCx = curX + halfW;
+        const curCy = curY + halfH;
+        const nextCx = nextX + halfW;
+        const nextCy = nextY + halfH;
+
+        // Prevent pulling past the blast origin
+        if (dir === "pull") {
+            const dot = (nextCx - originPoint.x) * (startCx - originPoint.x) + (nextCy - originPoint.y) * (startCy - originPoint.y);
+            if (dot < 0) {
+                stoppedBy = "origin";
+                break;
+            }
+        }
+
+        // Wall collision check
+        if (CONFIG.Canvas?.polygonBackends?.move?.testCollision) {
+            try {
+                const blockedByWall = CONFIG.Canvas.polygonBackends.move.testCollision(
+                    { x: curCx, y: curCy },
+                    { x: nextCx, y: nextCy },
+                    { type: "move", mode: "any" }
+                );
+                if (blockedByWall) {
+                    stoppedBy = "wall";
+                    break;
+                }
+            } catch (e) {}
+        }
+
+        // Token footprint overlap check (2px inset avoids edge-touching false positives)
+        const inset = 2;
+        const blockedByToken = blockingTokens.some(other => {
+            const ox = other.document.x;
+            const oy = other.document.y;
+            const ow = (other.document.width || 1) * gridSize;
+            const oh = (other.document.height || 1) * gridSize;
+            return (nextX + inset < ox + ow - inset) &&
+                   (nextX + wPx - inset > ox + inset) &&
+                   (nextY + inset < oy + oh - inset) &&
+                   (nextY + hPx - inset > oy + inset);
+        });
+        if (blockedByToken) {
+            stoppedBy = "token";
+            break;
+        }
+
+        curX = nextX;
+        curY = nextY;
+        movedSteps++;
+    }
+
+    if (movedSteps > 0) {
+        await tokenDoc.update({ x: curX, y: curY });
+    }
+
+    return {
+        moved: movedSteps > 0,
+        preX: startX,
+        preY: startY,
+        postX: curX,
+        postY: curY,
+        movedFeet: movedSteps * gridDist,
+        requestedFeet: reqFeet,
+        direction: dir,
+        stoppedBy
+    };
+}
+
 // --- CORE RULES ENGINE EXECUTOR ---
-async function executeEffectRules(targetsArray, contextStr, outcomeStr, originItem, messageActor, regionDoc = null) {
+async function executeEffectRules(targetsArray, contextStr, outcomeStr, originItem, messageActor, regionDoc = null, contextData = {}) {
     if (!originItem) return;
-    const flags = originItem.flags?.[MODULE_ID] || {};
+    const resolvedVariantId = contextData.variantId || regionDoc?.getFlag(MODULE_ID, "variantId") || null;
+    const flags = getEffectiveAoEFlags(originItem, resolvedVariantId);
     const rules = Array.isArray(flags.rules) ? flags.rules : Object.values(flags.rules || {});
     if (rules.length === 0) return;
 
@@ -1794,7 +2512,7 @@ async function executeEffectRules(targetsArray, contextStr, outcomeStr, originIt
             }
             for (let t of validTargets) {
                 const doc = t.document || t;
-                await generateReactiveSaveCard(doc, originItem, regionDoc, ruleDamage);
+                await generateReactiveSaveCard(doc, originItem, regionDoc, ruleDamage, resolvedVariantId);
             }
             continue;
         }
@@ -1807,8 +2525,9 @@ async function executeEffectRules(targetsArray, contextStr, outcomeStr, originIt
 
             try {
                 let conditionItem;
+                const cm = getSystemConditionManager();
                 if (!cleanUuid.includes(".")) {
-                    conditionItem = game.pf2e.ConditionManager.getCondition(cleanUuid.toLowerCase());
+                    conditionItem = cm?.getCondition(cleanUuid.toLowerCase());
                 } else {
                     conditionItem = await fromUuid(cleanUuid);
                 }
@@ -1852,7 +2571,8 @@ async function executeEffectRules(targetsArray, contextStr, outcomeStr, originIt
                         }
                     }
 
-                    if (regionDoc && rule.removeOnExit) {
+                    const linkToRegion = !!(regionDoc && (rule.removeOnExit || regionDoc.getFlag(MODULE_ID, "isSustained")));
+                    if (linkToRegion) {
                         itemData.flags = itemData.flags || {};
                         itemData.flags[MODULE_ID] = itemData.flags[MODULE_ID] || {};
                         itemData.flags[MODULE_ID].originRegion = regionDoc.id;
@@ -1867,7 +2587,7 @@ async function executeEffectRules(targetsArray, contextStr, outcomeStr, originIt
 
                         const createdItems = await actor.createEmbeddedDocuments("Item", [itemData]);
 
-                        if (regionDoc && rule.removeOnExit) {
+                        if (linkToRegion) {
                             for (let c of createdItems) {
                                 try { await c.setFlag(MODULE_ID, "originRegion", regionDoc.id); } catch(err) {}
                             }
@@ -1906,27 +2626,203 @@ async function executeEffectRules(targetsArray, contextStr, outcomeStr, originIt
             }
         }
 
+        if (rule.customEffect && rule.customEffect.name) {
+            try {
+                const linkToRegion = !!(regionDoc && (rule.removeOnExit || regionDoc.getFlag(MODULE_ID, "isSustained")));
+                const effectData = buildCustomEffectItemData(rule.customEffect, originItem, regionDoc, linkToRegion);
+
+                for (let t of validTargets) {
+                    const actor = t.actor || t.document?.actor;
+                    const tokenId = t.id || t.document?.id;
+                    const tokenName = t.name || t.document?.name || "Target";
+                    if (!actor) continue;
+
+                    const createdItems = await actor.createEmbeddedDocuments("Item", [effectData]);
+                    if (linkToRegion) {
+                        for (let c of createdItems) {
+                            try { await c.setFlag(MODULE_ID, "originRegion", regionDoc.id); } catch (err) {}
+                        }
+                    }
+
+                    const effectMsg = `<span style="font-weight: bold; color: var(--aer-accent-purple);">+ ${effectData.name}</span>`;
+                    const visualChip = `<span class="aer-chip-condition">+ ${effectData.name}</span>`;
+
+                    if (window.aoeEasyResolveApplying?.receipt) {
+                        let existingEntry = window.aoeEasyResolveApplying.receipt.find(r => r.tokenId === tokenId);
+                        if (existingEntry) {
+                            existingEntry.saveNote = existingEntry.saveNote ? `${existingEntry.saveNote}<br>${effectMsg}` : effectMsg;
+                            existingEntry.appliedConditions = existingEntry.appliedConditions || [];
+                            existingEntry.appliedConditions.push(visualChip);
+                        } else {
+                            window.aoeEasyResolveApplying.receipt.push({
+                                tokenId, speaker: { alias: tokenName }, img: t.document?.texture?.src || "icons/svg/mystery-man.svg",
+                                content: `<span style="font-weight: bold; color: #888;">Effect Applied</span>`,
+                                saveNote: effectMsg,
+                                forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false },
+                                appliedConditions: [visualChip]
+                            });
+                        }
+                    }
+                }
+            } catch (e) {
+                console.error("AoE Easy Resolve | Error applying customEffect", e);
+            }
+        }
+
         if (rule.damageFormula) {
             try {
                 const rollData = originItem ? originItem.getRollData() : {};
                 const parsedFormula = Roll.replaceFormulaData(rule.damageFormula, rollData);
-                const formula = rule.damageType ? `(${parsedFormula})[${rule.damageType}]` : parsedFormula;
-                const pf2eDamageClass = CONFIG.Dice.rolls.find(r => r.name === "DamageRoll") || Roll;
 
-                const dRoll = await new pf2eDamageClass(formula, rollData).evaluate();
+                if (rule.isPersistent) {
+                    const cm = getSystemConditionManager();
+                    const baseCond = cm?.getCondition("persistent-damage")?.toObject();
+                    if (baseCond) {
+                        const dmgType = rule.damageType || "untyped";
+                        const dcVal = parseInt(rule.persistentDC) || 15;
+                        baseCond.system.persistent = { formula: parsedFormula, damageType: dmgType, dc: dcVal };
 
-                const outcomeLabels = { criticalSuccess: "Critical", success: "Hit/Success", failure: "Miss/Failure", criticalFailure: "Critical Miss", always: "Persistent" };
-                const traitNotice = rule.trait ? ` (vs ${rule.trait})` : "";
+                        const linkToRegion = !!(regionDoc && (rule.removeOnExit || regionDoc.getFlag(MODULE_ID, "isSustained")));
+                        if (linkToRegion) {
+                            baseCond.flags = baseCond.flags || {};
+                            baseCond.flags[MODULE_ID] = { originRegion: regionDoc.id };
+                        }
 
-                const speakerActor = messageActor || game.user.character;
-                const speakerParams = speakerActor ? { actor: speakerActor } : {};
+                        for (let t of validTargets) {
+                            const actor = t.actor || t.document?.actor;
+                            const tokenId = t.id || t.document?.id;
+                            const tokenName = t.name || t.document?.name || "Target";
+                            if (!actor) continue;
 
-                await dRoll.toMessage({
-                    speaker: ChatMessage.getSpeaker(speakerParams),
-                    flavor: `<strong>${outcomeLabels[outcomeStr] || "Effect"} Damage!${traitNotice}</strong><br><span style="font-size: 0.9em; color: #555;">Triggered by: ${originItem.name}</span>`
-                });
+                            const createdItems = await actor.createEmbeddedDocuments("Item", [baseCond]);
+                            if (linkToRegion) {
+                                for (let c of createdItems) {
+                                    try { await c.setFlag(MODULE_ID, "originRegion", regionDoc.id); } catch (err) {}
+                                }
+                            }
+
+                            const pNote = `<span style="color:#ff6b6b">Persistent:</span> ${parsedFormula} ${dmgType}`;
+                            const pChip = `<span class="aer-chip-condition aer-chip-persist">Persistent: ${parsedFormula} ${dmgType}</span>`;
+
+                            if (window.aoeEasyResolveApplying?.receipt) {
+                                let existingEntry = window.aoeEasyResolveApplying.receipt.find(r => r.tokenId === tokenId);
+                                if (existingEntry) {
+                                    existingEntry.saveNote = existingEntry.saveNote ? `${existingEntry.saveNote}<br>${pNote}` : pNote;
+                                    existingEntry.appliedConditions = existingEntry.appliedConditions || [];
+                                    existingEntry.appliedConditions.push(pChip);
+                                    if (existingEntry.audit) {
+                                        existingEntry.audit.appliedPersistent = existingEntry.audit.appliedPersistent || [];
+                                        existingEntry.audit.appliedPersistent.push({ formula: parsedFormula, type: dmgType });
+                                    }
+                                } else {
+                                    window.aoeEasyResolveApplying.receipt.push({
+                                        tokenId, speaker: { alias: tokenName }, img: t.document?.texture?.src || "icons/svg/mystery-man.svg",
+                                        content: `<span style="font-weight: bold; color: #ff6b6b;">Persistent Damage</span>`,
+                                        saveNote: pNote,
+                                        forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false },
+                                        appliedConditions: [pChip]
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const formula = rule.damageType ? `(${parsedFormula})[${rule.damageType}]` : parsedFormula;
+                    const pf2eDamageClass = CONFIG.Dice.rolls.find(r => r.name === "DamageRoll") || Roll;
+                    const dRoll = await new pf2eDamageClass(formula, rollData).evaluate();
+
+                    const outcomeLabels = { criticalSuccess: "Critical", success: "Hit/Success", failure: "Miss/Failure", criticalFailure: "Critical Miss", always: "Persistent" };
+                    const traitNotice = rule.trait ? ` (vs ${rule.trait})` : "";
+                    const speakerActor = messageActor || game.user.character;
+                    const speakerParams = speakerActor ? { actor: speakerActor } : {};
+
+                    await dRoll.toMessage({
+                        speaker: ChatMessage.getSpeaker(speakerParams),
+                        flavor: `<strong>${outcomeLabels[outcomeStr] || "Effect"} Damage!${traitNotice}</strong><br><span style="font-size: 0.9em; color: #555;">Triggered by: ${originItem.name}</span>`
+                    });
+                }
             } catch(e) { 
-                console.error("AoE Easy Resolve | Error rolling bonus damage", e); 
+                console.error("AoE Easy Resolve | Error applying rule damage", e); 
+            }
+        }
+
+        if (rule.forcedMovement && Number(rule.forcedMovement.distance) > 0) {
+            const originPoint = contextData.originPoint || getRegionOriginPoint(regionDoc, originItem);
+            const dir = rule.forcedMovement.direction === "pull" ? "pull" : "push";
+            const dist = Number(rule.forcedMovement.distance);
+            const verb = dir === "pull" ? "Pulled" : "Pushed";
+            const reqVerb = dir === "pull" ? "Pull" : "Push";
+
+            for (let t of validTargets) {
+                const tokenId = t.id || t.document?.id;
+                const tokenName = t.name || t.document?.name || "Target";
+                const moveRes = await applyForcedMovement(t, originPoint, dir, dist);
+
+                let chipText = `${reqVerb} ${dist} ft (Manual)`;
+                if (moveRes.moved) {
+                    const stopTag = moveRes.stoppedBy ? ` (${moveRes.stoppedBy})` : "";
+                    chipText = `${verb} ${moveRes.movedFeet} ft${stopTag}`;
+                } else if (moveRes.reason !== "disabled") {
+                    const stopTag = moveRes.stoppedBy ? ` (${moveRes.stoppedBy})` : "";
+                    chipText = `${reqVerb} Blocked${stopTag}`;
+                }
+
+                const moveChip = `<span class="aer-chip-condition aer-chip-move"><i class="fas fa-arrows-alt"></i> ${chipText}</span>`;
+                if (window.aoeEasyResolveApplying?.receipt) {
+                    let existingEntry = window.aoeEasyResolveApplying.receipt.find(r => r.tokenId === tokenId);
+                    if (existingEntry) {
+                        existingEntry.appliedConditions = existingEntry.appliedConditions || [];
+                        existingEntry.appliedConditions.push(moveChip);
+                        if (moveRes.moved && !existingEntry.movementUndo) {
+                            existingEntry.movementUndo = { preX: moveRes.preX, preY: moveRes.preY };
+                        }
+                    } else {
+                        window.aoeEasyResolveApplying.receipt.push({
+                            tokenId, speaker: { alias: tokenName }, img: t.document?.texture?.src || "icons/svg/mystery-man.svg",
+                            content: `<span style="font-weight: bold; color: #7cc7ff;">${chipText}</span>`,
+                            saveNote: chipText,
+                            movementUndo: moveRes.moved ? { preX: moveRes.preX, preY: moveRes.preY } : null,
+                            forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false },
+                            appliedConditions: [moveChip]
+                        });
+                    }
+                }
+            }
+        }
+
+        if (rule.note && String(rule.note).trim()) {
+            const esc = foundry.utils.escapeHTML ?? (t => String(t));
+            const cleanNote = esc(String(rule.note).trim());
+            const noteMsg = `<span style="font-weight: bold; color: #f7dc6f;">Note:</span> ${cleanNote}`;
+            const noteChip = `<span class="aer-chip-condition aer-chip-note"><i class="fas fa-sticky-note"></i> ${cleanNote}</span>`;
+
+            for (let t of validTargets) {
+                const tokenId = t.id || t.document?.id;
+                const tokenName = t.name || t.document?.name || "Target";
+
+                if (window.aoeEasyResolveApplying?.receipt) {
+                    let existingEntry = window.aoeEasyResolveApplying.receipt.find(r => r.tokenId === tokenId);
+                    if (existingEntry) {
+                        existingEntry.saveNote = existingEntry.saveNote ? `${existingEntry.saveNote}<br>${noteMsg}` : noteMsg;
+                        existingEntry.appliedConditions = existingEntry.appliedConditions || [];
+                        existingEntry.appliedConditions.push(noteChip);
+                    } else {
+                        window.aoeEasyResolveApplying.receipt.push({
+                            tokenId, speaker: { alias: tokenName }, img: t.document?.texture?.src || "icons/svg/mystery-man.svg",
+                            content: `<span style="font-weight: bold; color: #f7dc6f;">Note</span>`,
+                            saveNote: noteMsg,
+                            forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false },
+                            appliedConditions: [noteChip]
+                        });
+                    }
+                } else {
+                    const gmIds = game.users.filter(u => u.isGM).map(u => u.id);
+                    await ChatMessage.create({
+                        speaker: ChatMessage.getSpeaker(),
+                        whisper: gmIds,
+                        content: `<div class="aoe-easy-resolve-card"><div class="aer-gm-note-banner"><i class="fas fa-sticky-note"></i> <span><strong>${esc(originItem.name)} (${esc(tokenName)}):</strong> ${cleanNote}</span></div></div>`
+                    });
+                }
             }
         }
     }
@@ -2030,12 +2926,96 @@ Hooks.once("init", async function () {
         type: Boolean,
         default: false
     });
+    game.settings.register(MODULE_ID, "allowTokenMovement", {
+        name: "Allow Forced Token Movement (Push / Pull)?",
+        hint: "When enabled, AoE rules with Push or Pull effects automatically slide tokens along the blast vector, stopping cleanly at walls and other tokens (and reversible via Undo). Disabled by default.",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: false
+    });
+
+    game.settings.register(MODULE_ID, "enableExperimentalPresets", {
+        name: "Enable Curated Spell & Item Presets (Experimental)",
+        hint: "Applies curated AoE Easy Resolve rules to ~1,475 PF2e & SF2e spells and items when no custom item config or companion module (like Necromancer Thrall Helper) is present. Priority: User Config > Companion Modules > Presets.",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: false,
+        onChange: () => { loadExperimentalPresets(); }
+    });
+
+    game.settings.register(MODULE_ID, "presetsAnnouncementSeen", {
+        name: "Experimental Presets Announcement Seen",
+        scope: "world",
+        config: false,
+        type: Boolean,
+        default: false
+    });
 
     loadTemplates([
         `modules/${MODULE_ID}/templates/chat-card.hbs`,
         `modules/${MODULE_ID}/templates/item-config.hbs`,
         `modules/${MODULE_ID}/templates/damage-audit.hbs`
     ]);
+});
+
+Hooks.once("ready", async () => {
+    await loadExperimentalPresets();
+
+    if (!game.user.isGM) return;
+    if (game.settings.get(MODULE_ID, "presetsAnnouncementSeen")) return;
+
+    const content = `
+        <div style="display: flex; flex-direction: column; gap: 10px; line-height: 1.45;">
+            <p style="margin: 0;">Hey! I've recently gone through and curated a huge list of spells, items, and effects that should now work properly out of the box using the AoE Easy Resolve formula.</p>
+            <p style="margin: 0;">This feature is still <strong>experimental</strong>, so it is off by default, and can be toggled anytime in <strong>Configure Settings &rarr; AoE Easy Resolve</strong>.</p>
+            <div style="background: rgba(155, 89, 182, 0.12); border: 1px solid rgba(155, 89, 182, 0.4); border-radius: 4px; padding: 8px 10px; font-size: 0.9em;">
+                <strong>Priority Order (Rule of the Land):</strong>
+                <ol style="margin: 4px 0 0 18px; padding: 0;">
+                    <li><strong>Your Custom Configs</strong> always win (including "Ignore This Item").</li>
+                    <li><strong>Companion Modules</strong> (like <em>Necromancer Thrall Helper</em>) take precedence for any spells they manage.</li>
+                    <li><strong>Experimental Presets</strong> are only used when nothing above is configured for that item.</li>
+                </ol>
+            </div>
+        </div>
+    `;
+
+    const markSeen = async () => {
+        try { await game.settings.set(MODULE_ID, "presetsAnnouncementSeen", true); } catch (e) {}
+    };
+
+    const enableNow = async () => {
+        await markSeen();
+        await game.settings.set(MODULE_ID, "enableExperimentalPresets", true);
+        ui.notifications.info("AoE Easy Resolve | Experimental Spell & Item Presets enabled!");
+    };
+
+    if (foundry.applications?.api?.DialogV2) {
+        const choice = await foundry.applications.api.DialogV2.wait({
+            window: { title: "AoE Easy Resolve: Experimental Presets", icon: "fas fa-gift" },
+            position: { width: 460 },
+            content,
+            rejectClose: false,
+            buttons: [
+                { action: "enable", label: "Enable Now", icon: "fas fa-check", default: true },
+                { action: "dismiss", label: "Keep Disabled", icon: "fas fa-times" }
+            ]
+        });
+        if (choice === "enable") await enableNow();
+        else await markSeen();
+    } else {
+        new Dialog({
+            title: "AoE Easy Resolve: Experimental Presets",
+            content,
+            buttons: {
+                enable: { icon: '<i class="fas fa-check"></i>', label: "Enable Now", callback: enableNow },
+                dismiss: { icon: '<i class="fas fa-times"></i>', label: "Keep Disabled", callback: markSeen }
+            },
+            default: "enable",
+            close: markSeen
+        }, { width: 460 }).render(true);
+    }
 });
 
 // --- APPLICATION V2 CONFIGURATOR ---
@@ -2070,6 +3050,7 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
         actions: {
             addRule: function(e, t) { this._onAddRule(e, t); },
             deleteRule: function(e, t) { this._onDeleteRule(e, t); },
+            deleteVariant: function(e, t) { this._onDeleteVariant(e, t); },
             toggleWizard: function(e, t) { this._onToggleWizard(e, t); },
             addDamagePart: function(e, t) { this._onAddDamagePart(e, t); },
             addWizardEffect: function(e, t) { this._onAddWizardEffect(e, t); },
@@ -2090,7 +3071,8 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
     }
 
     async _prepareContext(options) {
-        const flags = this.item.flags[MODULE_ID] || {};
+        const rawFlags = this.item.flags[MODULE_ID] || {};
+        const flags = getBaseAoEFlags(this.item);
 
         const pf2eDamageTypes = CONFIG.PF2E?.damageTypes || {};
         const damageTypeOptions = Object.entries(pf2eDamageTypes).map(([key, name]) => {
@@ -2142,8 +3124,17 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
                     isAllianceAll: !r.alliance || r.alliance === "all",
                     isAllianceEnemy: r.alliance === "enemy",
                     isAllianceAlly: r.alliance === "ally",
-                    removeOnExit: r.removeOnExit || false 
-                };
+                    removeOnExit: r.removeOnExit || false,
+                    isPersistent: !!r.isPersistent,
+                    persistentDC: r.persistentDC ?? "",
+                    moveNone: !r.forcedMovement?.direction,
+                    movePush: r.forcedMovement?.direction === "push",
+                    movePull: r.forcedMovement?.direction === "pull",
+                    moveDistance: r.forcedMovement?.distance ?? "",
+                    customEffectName: r.customEffect?.name || "",
+                  customEffectJson: r.customEffect ? JSON.stringify(r.customEffect) : "",
+                  note: r.note || ""
+              };
             })
             .filter(r => r !== null);
 
@@ -2168,7 +3159,7 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
         }));
 
         return {
-            isWizard: flags.wizardMode ?? game.settings.get(MODULE_ID, "defaultToWizard"), 
+            isWizard: rawFlags.wizardMode ?? game.settings.get(MODULE_ID, "defaultToWizard"), 
             isBasicSave: flags.isBasicSave ?? true, 
             mappedWizardEffects: mappedWizardEffects,
             useWizardEffects: flags.useWizardEffects || false,
@@ -2215,6 +3206,11 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
             customColor: flags.customColor || game.user?.color?.css || "#ff5500",
             damageTypeOptions: damageTypeOptions,
             multipliers: flags.multipliers || { criticalSuccess: "0", success: "0.5", failure: "1", criticalFailure: "2" },
+            persistentMultipliers: flags.persistentMultipliers || { criticalSuccess: "0", success: "0", failure: "1", criticalFailure: "2" },
+            isSustained: !!flags.isSustained,
+            sustainRetrigger: !!flags.sustainRetrigger,
+            gmNote: flags.gmNote || "",
+            variants: Array.isArray(flags.variants) ? flags.variants : Object.values(flags.variants || {}),
             processedRules: processedRules,
             enemyBaseStandard: !flags.enemyBaseEffect || flags.enemyBaseEffect === 'standard',
             enemyBaseHeal: flags.enemyBaseEffect === 'heal',
@@ -2322,7 +3318,7 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
     async _onSubmit(event, form, formData) {
         const expanded = foundry.utils.expandObject(formData.object);
         let aoeFlags = expanded.flags?.[MODULE_ID] || {};
-        const existingFlags = this.item.flags?.[MODULE_ID] || {};
+        const existingFlags = getBaseAoEFlags(this.item);
         
         const activeTab = this.element.querySelector('.aer-app-nav a.item.active')?.dataset?.tab || "wizard";
         
@@ -2376,12 +3372,28 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
 
             let manualRules = [];
             if (aoeFlags.rules) {
-                manualRules = Object.values(aoeFlags.rules).map(r => ({
-                    ...r,
-                    removeOnExit: !!r.removeOnExit,
-                    promptSave: !!r.promptSave,
-                    isWizardRule: false 
-                }));
+                manualRules = Object.values(aoeFlags.rules).map(r => {
+                    const cleanRule = {
+                        ...r,
+                        removeOnExit: !!r.removeOnExit,
+                        promptSave: !!r.promptSave,
+                        isPersistent: !!r.isPersistent,
+                        isWizardRule: false
+                    };
+                    if (cleanRule.moveDirection && Number(cleanRule.moveDistance) > 0) {
+                        cleanRule.forcedMovement = { direction: cleanRule.moveDirection, distance: Number(cleanRule.moveDistance) };
+                    } else {
+                        delete cleanRule.forcedMovement;
+                    }
+                    delete cleanRule.moveDirection;
+                    delete cleanRule.moveDistance;
+
+                    if (cleanRule.customEffectJson) {
+                        try { cleanRule.customEffect = JSON.parse(cleanRule.customEffectJson); } catch (e) {}
+                    }
+                    delete cleanRule.customEffectJson;
+                    return cleanRule;
+                });
             }
             const currentRules = Array.isArray(existingFlags.rules) ? existingFlags.rules : Object.values(existingFlags.rules || {});
             const wizardRules = currentRules.filter(r => r.isWizardRule);
@@ -2397,8 +3409,15 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
         aoeFlags.excludeCaster = !!aoeFlags.excludeCaster;
         aoeFlags.zoneHeight = aoeFlags.zoneHeight ?? "";
         aoeFlags.multipliers = aoeFlags.multipliers || existingFlags.multipliers || { criticalSuccess: "0", success: "0.5", failure: "1", criticalFailure: "2" };
+        aoeFlags.persistentMultipliers = aoeFlags.persistentMultipliers || existingFlags.persistentMultipliers || { criticalSuccess: "0", success: "0", failure: "1", criticalFailure: "2" };
+        aoeFlags.isSustained = activeTab === "wizard" ? (existingFlags.isSustained || false) : !!aoeFlags.isSustained;
+        aoeFlags.sustainRetrigger = activeTab === "wizard" ? (existingFlags.sustainRetrigger || false) : !!aoeFlags.sustainRetrigger;
+        aoeFlags.gmNote = activeTab === "wizard" ? (existingFlags.gmNote || "") : String(aoeFlags.gmNote || "").trim();
         aoeFlags.useCustomColor = !!aoeFlags.useCustomColor;
         aoeFlags.customColor = aoeFlags.customColor || existingFlags.customColor || "#ff5500";
+        aoeFlags.variants = Array.isArray(existingFlags.variants) ? existingFlags.variants : Object.values(existingFlags.variants || {});
+        delete aoeFlags._aerSource;
+        delete aoeFlags._aerSourceModule;
         
         if (this.doc.documentName === "Macro") {
             const macroUpdate = {
@@ -2454,6 +3473,16 @@ class AoEItemConfigApp extends HandlebarsApplicationMixin(ApplicationV2) {
         
         await this.item.update({ [`flags.${MODULE_ID}.rules`]: [...manualRules, ...oldWizardRules] });
         this.render({force: true});
+    }
+
+    async _onDeleteVariant(event, target) {
+        const targetId = target.dataset.variantId;
+        const existing = Array.isArray(this.item.flags[MODULE_ID]?.variants)
+            ? [...this.item.flags[MODULE_ID].variants]
+            : Object.values(this.item.flags[MODULE_ID]?.variants || {});
+        const filtered = existing.filter(v => (v.id || v.label) !== targetId);
+        await this.item.update({ [`flags.${MODULE_ID}.variants`]: filtered });
+        this.render({ force: true });
     }
 
     async _onAddDamagePart(event, target) {
@@ -2705,10 +3734,11 @@ Hooks.on("renderMacroConfig", (app, element) => {
 Hooks.on("renderItemSheet", async (app, html, data) => {
     if (!["spell", "feat", "action", "consumable", "weapon", "equipment", "melee"].includes(app.item.type)) return;
     
-    const flags = app.item.flags[MODULE_ID] || {};
+    const flags = getBaseAoEFlags(app.item);
     const rulesCount = Array.isArray(flags.rules) ? flags.rules.length : Object.keys(flags.rules || {}).length;
+    const variantsCount = Array.isArray(flags.variants) ? flags.variants.length : Object.keys(flags.variants || {}).length;
     const hasZone = flags.hazardDuration || flags.terrainEffect === "difficult" || flags.terrainEffect === "greater";
-    const isConfigured = flags.useOverride || flags.useCustomDamage || flags.provideTemplate || rulesCount > 0 || flags.enableMultiTarget || flags.isAreaDamage || hasZone;
+    const isConfigured = flags.useOverride || flags.useCustomDamage || flags.provideTemplate || rulesCount > 0 || variantsCount > 0 || flags.enableMultiTarget || flags.isAreaDamage || hasZone || !!flags.isSustained || !!flags.gmNote;
     
     const $html = html instanceof jQuery ? html : $(html);
     let insertTarget = $html.find(".tab[data-tab='details']");
@@ -2752,6 +3782,16 @@ Hooks.on("renderItemSheet", async (app, html, data) => {
 
     if (hasZone) {
         pills.push(`<span style="background: #f1c40f; color: black; padding: 2px 8px; border-radius: 12px; font-size: 0.8em; font-weight: bold;">Hazard Zone</span>`);
+    }
+
+    if (variantsCount > 0) {
+        pills.push(`<span style="background: #9b59b6; color: white; padding: 2px 8px; border-radius: 12px; font-size: 0.8em; font-weight: bold;">${variantsCount} Variants</span>`);
+    }
+
+    if (flags._aerSource === "preset") {
+        pills.unshift(`<span style="background: #16a085; color: white; padding: 2px 8px; border-radius: 12px; font-size: 0.8em; font-weight: bold;" title="Using built-in experimental preset. Click Configure to save a custom override.">Preset (Exp.)</span>`);
+    } else if (flags._aerSource === "module") {
+        pills.unshift(`<span style="background: #2c3e50; color: #ecf0f1; padding: 2px 8px; border-radius: 12px; font-size: 0.8em; font-weight: bold;" title="Handled by companion module (${flags._aerSourceModule}).">Module Managed</span>`);
     }
 
     const bannerHtml = `
@@ -2957,10 +3997,32 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
             }, 50);
         }
         return;
+
+    }
+    if (message.getFlag(MODULE_ID, "isSustainPrompt")) {
+        const $msgEl = html instanceof jQuery ? html : $(html);
+        const sData = message.flags[MODULE_ID];
+        const canControl = game.user.isGM || (sData.casterUserId && sData.casterUserId === game.user.id);
+        if (!canControl) {
+            $msgEl.find(".aer-sustain-action-btn").prop("disabled", true);
+            return;
+        }
+        $msgEl.find(".aer-sustain-action-btn").off("click").on("click", (ev) => {
+            ev.preventDefault();
+            const subAction = ev.currentTarget.dataset.sustainAction;
+            $msgEl.find(".aer-sustain-action-btn").prop("disabled", true);
+            window.aoeEasyResolveRoute("sustainRegionAction", {
+                messageId: message.id,
+                sceneId: sData.sceneId,
+                regionId: sData.regionId,
+                subAction
+            });
+        });
+        return;
     }
 
     const item = message.item;
-    const flags = item?.flags[MODULE_ID] || {};
+    const flags = getBaseAoEFlags(item);
 
     const msgSysFlags = getSystemFlags(message);
     const contextType = msgSysFlags.context?.type;
@@ -2970,12 +4032,168 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
     const $html = html instanceof jQuery ? html : $(html);
     
 
-    if (item && !isRollCard) {
+    if (item && !isRollCard && !flags.ignoreAoE) {
         if ($html.find(".er-template-toolbar").length === 0) {
+            const rawVariants = Array.isArray(flags.variants) ? flags.variants : Object.values(flags.variants || {});
+            const validVariants = rawVariants.filter(v => v && (v.id || v.label));
             const hasTemplateTools = flags.provideTemplate || isTactical;
             const hasMultiTarget = flags.enableMultiTarget;
 
-            if (hasTemplateTools || hasMultiTarget) {
+            if (validVariants.length > 0) {
+                const esc = foundry.utils.escapeHTML ?? (t => String(t));
+                const getVariantIcon = (v) => {
+                    if (v.enableMultiTarget) return "fa-bullseye";
+                    if (v.tacticalDrawing) return "fa-stamp";
+                    const st = v.templateType || "circle";
+                    if (st === "cone") return "fa-play";
+                    if (st === "ray" || st === "line") return "fa-ruler-horizontal";
+                    if (st === "emanation") return "fa-dot-circle";
+                    return "fa-circle";
+                };
+                const formatVariantMeta = (v) => {
+                    const parts = [];
+                    if (v.enableMultiTarget) parts.push("Targets");
+                    else if (v.tacticalDrawing) parts.push("Tactical");
+                    else if (v.templateType) {
+                        const shapeNames = { circle: "Burst", burst: "Burst", cone: "Cone", ray: "Line", line: "Line", emanation: "Emanation" };
+                        const sName = shapeNames[v.templateType] || titleCaseLabel(v.templateType);
+                        parts.push(v.templateDistance ? `${v.templateDistance} ft ${sName}` : sName);
+                    }
+                    if (v.noSave) parts.push("No Save");
+                    else if (v.saveType) parts.push(titleCaseLabel(v.saveType));
+                    return parts.length > 0 ? ` (${parts.join(" / ")})` : "";
+                };
+
+                let toolbarHtml = `<div class="er-template-toolbar aer-variant-toolbar">`;
+                if (validVariants.length <= 3) {
+                    for (const v of validVariants) {
+                        const vId = esc(v.id || v.label);
+                        const vLabel = esc(v.label || v.id);
+                        const meta = esc(formatVariantMeta(v));
+                        toolbarHtml += `<button type="button" class="aer-variant-btn" data-variant-id="${vId}" title="${vLabel}${meta}"><i class="fas ${getVariantIcon(v)}"></i> ${vLabel}</button>`;
+                    }
+                } else {
+                    const optionsHtml = validVariants.map(v => {
+                        const vId = esc(v.id || v.label);
+                        const vLabel = esc(v.label || v.id);
+                        const meta = esc(formatVariantMeta(v));
+                        return `<option value="${vId}">${vLabel}${meta}</option>`;
+                    }).join("");
+                    toolbarHtml += `
+                        <div class="aer-variant-picker">
+                            <select class="aer-variant-select">${optionsHtml}</select>
+                            <button type="button" class="aer-variant-launch-btn" title="Place / Resolve Selected Variant"><i class="fas fa-bullseye"></i> Use</button>
+                        </div>
+                    `;
+                }
+                toolbarHtml += `</div>`;
+                $html.find(".message-content").append(toolbarHtml);
+
+                const launchVariant = async (variantId, anchorEl) => {
+                    const vFlags = getEffectiveAoEFlags(item, variantId);
+                    const vLabel = vFlags._variantLabel || variantId;
+                    const castLevel = resolveCastRank(item, message);
+
+                    let finalDC = vFlags.useOverride
+                        ? getSystemSaveDC(item, vFlags.dcType, vFlags.saveDC)
+                        : (item.system?.defense?.save?.dc?.value || getSystemSaveDC(item, "spell"));
+                    let finalType = vFlags.useOverride ? vFlags.saveType : (item.system?.defense?.save?.statistic || null);
+
+                    if (!finalDC && !vFlags.noSave) {
+                        const dcMatch = $html.text().match(/DC\s*(\d+)/i);
+                        if (dcMatch) finalDC = parseInt(dcMatch[1], 10);
+                    }
+                    if (!finalType && !vFlags.noSave) {
+                        const cardText = $html.text().toLowerCase();
+                        if (cardText.includes("fortitude")) finalType = "fortitude";
+                        else if (cardText.includes("will")) finalType = "will";
+                        else finalType = "reflex";
+                    }
+
+                    const isBasicSave = vFlags.useOverride ? (vFlags.isBasicSave ?? true) : (item.system?.defense?.save?.basic ?? true);
+                    const cardTitle = `${item.name} (${vLabel})`;
+                    const durVal = vFlags.hazardDuration || (vFlags.isSustained ? "sustained" : null);
+
+                    window.aoeEasyResolveCache = {
+                        item: item,
+                        variantId: variantId,
+                        name: cardTitle,
+                        dc: vFlags.noSave ? null : finalDC,
+                        type: finalType || "reflex",
+                        isBasicSave: isBasicSave,
+                        hazardDuration: durVal,
+                        originMessageId: message.id,
+                        castLevel: castLevel
+                    };
+
+                    if (vFlags.enableMultiTarget) {
+                        const targets = Array.from(game.user.targets);
+                        if (targets.length === 0) {
+                            window.aoeEasyResolveCache = null;
+                            return ui.notifications.warn("AoE Easy Resolve | You must target tokens on the canvas first!");
+                        }
+                        window.aoeEasyResolveCache = null;
+                        await generateTemplateCard(null, {
+                            itemName: cardTitle,
+                            saveType: finalType || "reflex",
+                            saveDC: vFlags.noSave ? null : finalDC,
+                            isBasicSave: isBasicSave,
+                            originItem: item,
+                            variantId: variantId,
+                            hazardDamage: vFlags.hazardDamage || null,
+                            hazardDuration: durVal,
+                            originMessageId: message.id,
+                            castLevel: castLevel,
+                            preselectedTargets: targets
+                        });
+                        return;
+                    }
+
+                    if (vFlags.tacticalDrawing) {
+                        const parsedBlocks = parseInt(vFlags.tacticalBlocks);
+                        if (!isNaN(parsedBlocks) && parsedBlocks > 0) {
+                            startTacticalStampMode(item, vFlags, castLevel);
+                        } else {
+                            canvas.regions.activate();
+                            setTimeout(() => {
+                                if (typeof ui.controls?.initialize === "function") {
+                                    ui.controls.initialize({ control: "regions", tool: "polygon" });
+                                }
+                            }, 100);
+                            ui.notifications.info(`AoE Easy Resolve | Draw the tactical shape for ${vLabel}.`);
+                        }
+                        return;
+                    }
+
+                    const rawShape = vFlags.templateType || "circle";
+                    const shapeMap = { circle: "burst", burst: "burst", cone: "cone", ray: "line", line: "line", emanation: "emanation" };
+                    const shapeType = shapeMap[rawShape] || "burst";
+                    const targetDistance = vFlags.templateDistance || 15;
+
+                    const linkText = `@Template[type:${shapeType}|distance:${targetDistance}]`;
+                    const enriched = await TextEditor.enrichHTML(`<div>${linkText}</div>`, { async: true });
+
+                    const ghostContainer = document.createElement("div");
+                    ghostContainer.style.display = "none";
+                    ghostContainer.innerHTML = typeof enriched === "string" ? enriched : enriched.outerHTML;
+                    (anchorEl?.parentNode || $html[0]).appendChild(ghostContainer);
+
+                    const ghostBtn = ghostContainer.querySelector("a, button, [data-pf2-action]") || ghostContainer.firstElementChild?.firstElementChild;
+                    if (ghostBtn) ghostBtn.dispatchEvent(new MouseEvent("click", { view: window, bubbles: true, cancelable: true }));
+                    setTimeout(() => ghostContainer.remove(), 100);
+                };
+
+                $html.find(".aer-variant-btn").off("click").on("click", async (ev) => {
+                    ev.preventDefault();
+                    await launchVariant(ev.currentTarget.dataset.variantId, ev.currentTarget);
+                });
+
+                $html.find(".aer-variant-launch-btn").off("click").on("click", async (ev) => {
+                    ev.preventDefault();
+                    const selectedId = $html.find(".aer-variant-select").val();
+                    if (selectedId) await launchVariant(selectedId, ev.currentTarget);
+                });
+            } else if (hasTemplateTools || hasMultiTarget) {
                 let buttonsHtml = `<div class="er-template-toolbar" style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px;">`;
                 
                 if (flags.provideTemplate) {
@@ -3089,7 +4307,7 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
                         return ui.notifications.warn("AoE Easy Resolve | You must target tokens on the canvas first!");
                     }
 
-                    let finalDC = flags.useOverride ? getSystemSaveDC(item, flags.dcType, flags.saveDC) : (item?.system?.defense?.save?.dc?.value || null);
+                    let finalDC = flags.useOverride ? getSystemSaveDC(item, flags.dcType, flags.saveDC) : (item?.system?.defense?.save?.dc?.value || getSystemSaveDC(item, "spell"));
                     let finalType = flags.useOverride ? flags.saveType : (item?.system?.defense?.save?.statistic || null);
 
                     if (!finalDC) {
@@ -3126,7 +4344,7 @@ Hooks.on("renderChatMessageHTML", (message, html, data) => {
 
     const templateButtons = $html.find('[data-pf2-action="createTemplate"], .inline-template, button[data-action="spellTemplate"], button[data-action="place-template"], button:contains("burst"), button:contains("cone"), button:contains("line"), button:contains("emanation")');
     templateButtons.on("click", (ev) => {
-        const aoeFlags = item?.flags[MODULE_ID] || {};
+        const aoeFlags = getBaseAoEFlags(item);
         let fallbackName = item?.name || "AoE Effects";
         if (!item && message.flavor) fallbackName = message.flavor.replace(/<[^>]*>?/gm, '').trim();
 
@@ -3225,13 +4443,20 @@ if (message.getFlag(MODULE_ID, "isResolutionSummary")) {
 
             try {
                 if (Object.keys(hpUpdates).length > 0) await actor.update(hpUpdates);
+                if (entry.movement && Number.isFinite(entry.movement.preX) && Number.isFinite(entry.movement.preY)) {
+                    await token.document.update({ x: entry.movement.preX, y: entry.movement.preY });
+                }
                 await freshMsg.update({ [`flags.${MODULE_ID}.undoData.${tokenId}.reverted`]: true });
-                ui.notifications.info(`AoE Easy Resolve | Reverted HP change for ${token.name}.`);
+                ui.notifications.info(`AoE Easy Resolve | Reverted changes for ${token.name}.`);
             } catch (err) {
                 $undoBtn.prop("disabled", false);
                 console.error("AoE Easy Resolve | Failed to revert HP change:", err);
             }
         });
+    }
+    const summaryCasterId = message.getFlag(MODULE_ID, "casterUserId");
+    if (!game.user.isGM && summaryCasterId !== game.user.id) {
+        $html.find(".aer-gm-note-banner").hide();
     }
     const receiptData = message.getFlag(MODULE_ID, "receiptData") || {};
 
@@ -3347,7 +4572,10 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
         $html.find(".rescan-area-btn").hide();
         $html.find(".aer-gm-review-banner").hide();
         $html.find(".toggle-applied-btn").css({ "pointer-events": "none", "cursor": "default" }).removeAttr("data-tooltip");
-        if (!isCasterUser) $html.find(".roll-damage-btn").hide();
+        if (!isCasterUser) {
+            $html.find(".roll-damage-btn").hide();
+            $html.find(".aer-gm-note-banner").hide();
+        }
     }
 
     $html.find(".confirm-broadcast-btn").off("click").on("click", async (event) => {
@@ -3375,7 +4603,7 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
                 originItem = await resolveOriginUuid(aoeData.itemUuid); 
             }
             
-            const aoeFlags = originItem?.flags?.[MODULE_ID] || {};
+            const aoeFlags = getEffectiveAoEFlags(originItem, aoeData.variantId);
             const itemHasDamage = aoeData.hazardDamage || 
                                   (originItem?.system?.damage && Object.keys(originItem.system.damage).length > 0) || 
                                   (aoeFlags.useCustomDamage && aoeFlags.baseDamage);
@@ -3413,7 +4641,7 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
             originItem = await resolveOriginUuid(aoeData.itemUuid); 
         }
 
-        const aoeFlags = originItem?.flags?.[MODULE_ID] || {};
+        const aoeFlags = getEffectiveAoEFlags(originItem, aoeData.variantId);
         const hazardDamage = aoeData.hazardDamage; 
         
         const useCustomDamage = aoeFlags.useCustomDamage || !!hazardDamage;
@@ -3904,7 +5132,7 @@ $html.find(".rescan-area-btn").off("click").on("click", async (event) => {
         originItem = await resolveOriginUuid(aoeData.itemUuid); 
     }
 
-    const scannedTokens = getTokensInRegion(regionDoc, originItem);
+    const scannedTokens = getTokensInRegion(regionDoc, originItem, null, aoeData.variantId);
     if (scannedTokens.length === 0) {
         return ui.notifications.warn("AoE Easy Resolve | No valid tokens found inside the Region.");
     }
@@ -3914,8 +5142,9 @@ $html.find(".rescan-area-btn").off("click").on("click", async (event) => {
     const isVoid = itemTraits.includes("void") || itemTraits.includes("negative");
     const isHealingTrait = itemTraits.includes("healing");
 
-    const enemyBaseEffect = originItem?.flags?.[MODULE_ID]?.enemyBaseEffect || "standard";
-    const allyBaseEffect = originItem?.flags?.[MODULE_ID]?.allyBaseEffect || "standard";
+    const vFlags = getEffectiveAoEFlags(originItem, aoeData.variantId);
+    const enemyBaseEffect = vFlags.enemyBaseEffect || "standard";
+    const allyBaseEffect = vFlags.allyBaseEffect || "standard";
     const casterAlliance = originItem?.actor?.alliance || "party";
 
     const oldTargets = aoeData.targets || {};
@@ -4027,8 +5256,9 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
     const isVoid = itemTraits.includes("void") || itemTraits.includes("negative");
     const isHealingTrait = itemTraits.includes("healing");
 
-    const enemyBaseEffect = originItem?.flags?.[MODULE_ID]?.enemyBaseEffect || "standard";
-    const allyBaseEffect = originItem?.flags?.[MODULE_ID]?.allyBaseEffect || "standard";
+    const vFlags = getEffectiveAoEFlags(originItem, aoeData.variantId);
+    const enemyBaseEffect = vFlags.enemyBaseEffect || "standard";
+    const allyBaseEffect = vFlags.allyBaseEffect || "standard";
     const casterAlliance = originItem?.actor?.alliance || "party";
 
     let mergedTargets = foundry.utils.deepClone(aoeData.targets || {});
@@ -4123,8 +5353,9 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
         const hasDamage = aoeData.hazardDamage || (originItem?.system?.damage && Object.keys(originItem.system.damage).length > 0);
         const extraRollOptions = [];
         
+        const isAreaEffect = !!(aoeData.templateId || originItem?.flags?.[MODULE_ID]?.isAreaDamage);
         if (saveType === "reflex") {
-            extraRollOptions.push("area-effect");
+            if (isAreaEffect) extraRollOptions.push("area-effect");
             if (hasDamage) extraRollOptions.push("damaging-effect");
         }
 
@@ -4212,10 +5443,11 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             rollOptions.item = pf2eOriginItem;
             if (pf2eOriginItem.actor) rollOptions.origin = pf2eOriginItem.actor;
         }
-        if (saveType === "reflex") {
-            rollOptions.extraRollOptions.push("area-effect");
-            if (hasDamage) rollOptions.extraRollOptions.push("damaging-effect");
-        }
+        const isAreaEffect = !!(aoeData.templateId || originItem?.flags?.[MODULE_ID]?.isAreaDamage);
+      if (saveType === "reflex") {
+          if (isAreaEffect) rollOptions.extraRollOptions.push("area-effect");
+          if (hasDamage) rollOptions.extraRollOptions.push("damaging-effect");
+      }
         
         const rollResult = await token.actor.saves[saveType].roll(rollOptions);
         if (!rollResult) return;
@@ -4292,11 +5524,12 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             if (pf2eOriginItem.actor) rollOptions.origin = pf2eOriginItem.actor;
         }
         
-        let extraTraits = ["fortune"];
-        if (saveType === "reflex") {
-            extraTraits.push("area-effect");
-            if (hasDamage) extraTraits.push("damaging-effect");
-        }
+        const isAreaEffect = !!(aoeData.templateId || originItem?.flags?.[MODULE_ID]?.isAreaDamage);
+      let extraTraits = ["fortune"];
+      if (saveType === "reflex") {
+          if (isAreaEffect) extraTraits.push("area-effect");
+          if (hasDamage) extraTraits.push("damaging-effect");
+      }
         rollOptions.extraRollOptions = extraTraits;
         
         const rollResult = await token.actor.saves[saveType].roll(rollOptions);
@@ -4490,8 +5723,10 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             originItem = await resolveOriginUuid(aoeData.itemUuid); 
         }
 
-        const aoeFlags = originItem?.flags?.[MODULE_ID] || {};
+        const aoeFlags = getEffectiveAoEFlags(originItem, aoeData.variantId);
         const itemMultipliers = aoeFlags.multipliers || {};
+        const itemPersistentMultipliers = aoeFlags.persistentMultipliers || {};
+        const activeRegionDoc = aoeData.templateId ? canvas.scene?.regions?.get(aoeData.templateId) || null : null;
         let processedCount = 0;
 
         const itemHasDamage = (originItem?.system?.damage && Object.keys(originItem.system.damage).length > 0) || 
@@ -4660,22 +5895,34 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
 
                     if (aoeData.damageTotal !== undefined && aoeData.damageTotal !== null) {
                         let multiplier = 0;
+                        let persistentMultiplier = 0;
                         if (isHealEffect || isNoSave) {
-                            multiplier = 1; 
+                            multiplier = 1;
+                            persistentMultiplier = 1;
                         } else {
+                            const isBasic = aoeData.isBasicSave !== false;
                             const customVal = itemMultipliers[dos];
                             if (customVal !== undefined && customVal !== null && customVal.toString().trim() !== "") {
                                 multiplier = parseFloat(customVal);
-                            } else {
-                                const isBasic = aoeData.isBasicSave !== false;
-                                if (isBasic) {
-                                    if (dos === "criticalFailure") multiplier = 2;
-                                    else if (dos === "failure") multiplier = 1;
-                                    else if (dos === "success") multiplier = 0.5;
-                                    else if (dos === "criticalSuccess") multiplier = 0;
-                                } else {
-                                    if (dos === "criticalFailure" || dos === "failure") multiplier = 1;
-                                }
+                            } else if (isBasic) {
+                                if (dos === "criticalFailure") multiplier = 2;
+                                else if (dos === "failure") multiplier = 1;
+                                else if (dos === "success") multiplier = 0.5;
+                                else if (dos === "criticalSuccess") multiplier = 0;
+                            } else if (dos === "criticalFailure" || dos === "failure") {
+                                multiplier = 1;
+                            }
+
+                            const customPersistVal = itemPersistentMultipliers[dos];
+                            if (customPersistVal !== undefined && customPersistVal !== null && customPersistVal.toString().trim() !== "") {
+                                persistentMultiplier = parseFloat(customPersistVal);
+                            } else if (isBasic) {
+                                // PF2e/SF2e standard: persistent damage does not apply on Success or Crit Success
+                                if (dos === "criticalFailure") persistentMultiplier = 2;
+                                else if (dos === "failure") persistentMultiplier = 1;
+                                else persistentMultiplier = 0;
+                            } else if (dos === "criticalFailure" || dos === "failure") {
+                                persistentMultiplier = 1;
                             }
                         }
 
@@ -4693,7 +5940,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                             window.aoeEasyResolveApplying.activeSaveNote = `Save Mitigation: ${dosMap[dos] || dos} (x${multiplier})`;
                         }
 
-                        if (multiplier > 0) {
+                        if (multiplier > 0 || persistentMultiplier > 0) {
                             if (isHealEffect) {
                                 const healAmount = aoeData.damageTotal;
                                 const currentHP = token.actor.system.attributes.hp.value;
@@ -4752,14 +5999,20 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                                 }
 
                                                 if (isPersistent) {
-                                                    if (multiplier > 0) {
+                                                    if (persistentMultiplier > 0) {
                                                         let pFormula = inst.head?.expression || inst.total?.toString() || "0";
-                                                        if (multiplier !== 1) pFormula = `(${pFormula}) * ${multiplier}`;
+                                                        if (persistentMultiplier !== 1) pFormula = `(${pFormula}) * ${persistentMultiplier}`;
                                                         appliedPersistent.push({ formula: pFormula, type: flavor });
                                                         tokenAudit.scaledInstances.push({
                                                             rawTotal: baseTotal, scaledTotal: 0, rawTypeLabel: titleCaseLabel(rawType),
                                                             finalTypeLabel: titleCaseLabel(flavor), wasOverridden, isPersistent: true,
                                                             persistentFormula: pFormula
+                                                        });
+                                                    } else {
+                                                        tokenAudit.scaledInstances.push({
+                                                            rawTotal: baseTotal, scaledTotal: 0, rawTypeLabel: titleCaseLabel(rawType),
+                                                            finalTypeLabel: titleCaseLabel(flavor), wasOverridden, isPersistent: true,
+                                                            skippedReason: "No persistent damage on this save outcome"
                                                         });
                                                     }
                                                 } else {
@@ -4795,6 +6048,13 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                     window.aoeEasyResolveApplying.receipt.push({
                                         tokenId: tokenId, speaker: { alias: token.name }, img: token.document?.texture?.src || "icons/svg/mystery-man.svg",
                                         content: `<span style="font-weight: bold; color: #888;">Immune. Takes no damage.</span>`, saveNote: "Target is Immune",
+                                        forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false }
+                                    });
+                                } else if (!damageToApply && appliedPersistent.length === 0) {
+                                    tokenAudit.mode = "noDamage";
+                                    window.aoeEasyResolveApplying.receipt.push({
+                                        tokenId: tokenId, speaker: { alias: token.name }, img: token.document?.texture?.src || "icons/svg/mystery-man.svg",
+                                        content: `<span style="font-weight: bold; color: #888;">Takes no damage.</span>`, saveNote: window.aoeEasyResolveApplying.activeSaveNote || "Saved",
                                         forensics: { valueTotal: 0, isHealing: false, mitigatedTotal: 0, isKill: false }
                                     });
                                 } else if (damageToApply && (immediateTotal > 0 || (immediateTotal === 0 && appliedPersistent.length === 0))) {
@@ -4834,11 +6094,13 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                                         } catch (fallbackError) { }
                                     }
                                 }
+                                
 
                                 if (appliedPersistent.length > 0) {
                                     for (const p of appliedPersistent) {
                                         try {
-                                            const baseCondition = game.pf2e.ConditionManager.getCondition("persistent-damage").toObject();
+                                            const baseCondition = getSystemConditionManager()?.getCondition("persistent-damage")?.toObject();
+                                            if (!baseCondition) continue;
                                             baseCondition.system.persistent = { formula: p.formula, damageType: p.type, dc: 15 };
                                             await token.actor.createEmbeddedDocuments("Item", [baseCondition]);
                                         } catch (err) { }
@@ -4900,7 +6162,10 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     }
 
                     const saveContext = aoeData.isReactive ? "reactiveSave" : "save";
-                    await executeEffectRules([token], saveContext, dos, originItem, message.actor);
+                    await executeEffectRules([token], saveContext, dos, originItem, message.actor, activeRegionDoc, {
+                        originPoint: aoeData.originPoint || null,
+                        variantId: aoeData.variantId || null
+                    });
 
                     const effectOnlyEntry = window.aoeEasyResolveApplying.receipt.find(r => r.tokenId === tokenId && !r.audit);
                     if (effectOnlyEntry) effectOnlyEntry.audit = tokenAudit;
@@ -4919,7 +6184,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             window.aoeEasyResolveApplying = null;
 
             if (receiptList.length > 0) {
-                const title = originItem ? originItem.name : "Effect Resolution";
+                const title = aoeData.itemName || (originItem ? originItem.name : "Effect Resolution");
                 const totalDmg = aoeData.damageTotal;
                 const dmgBreakdown = aoeData.damageBreakdown;
                 
@@ -4929,12 +6194,19 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     headerExtra = `<div style="margin-top: 4px;"><span class="aer-receipt-base-roll" data-tooltip="${baseTooltip}" data-tooltip-direction="UP">Base Roll: ${dmgBreakdown || totalDmg} <i class="fas fa-info-circle" style="font-size: 0.85em; opacity: 0.8;"></i></span></div>`;
                 }
                 
+                const escNote = foundry.utils.escapeHTML ?? (t => String(t));
+                const rawGmNote = aoeData.gmNote || aoeFlags.gmNote || "";
+                const gmNoteBanner = rawGmNote
+                    ? `<div class="aer-gm-note-banner"><i class="fas fa-sticky-note"></i> <span>${escNote(rawGmNote)}</span></div>`
+                    : "";
+
                 let receiptHtml = `<div class="aoe-easy-resolve-card">
                     <header style="text-align: center; margin-bottom: 10px; border-bottom: 2px solid #333; padding-bottom: 5px;">
                         <h2 style="margin: 0; font-size: 1.5em;">${title}</h2>
                         <div style="font-weight: bold; font-size: 1em; color: #888;">Resolution Summary</div>
                         ${headerExtra}
                     </header>
+                    ${gmNoteBanner}
                     <div class="targets-section" style="display: flex; flex-direction: column; gap: 4px;">`;
 
                 for (let entry of receiptList) {
@@ -4972,7 +6244,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                   
                   cleanContent = cleanContent.trim();
 
-                  const hasUndoableDelta = (entry.hpDelta || 0) !== 0 || (entry.tempDelta || 0) !== 0;
+                  const hasUndoableDelta = (entry.hpDelta || 0) !== 0 || (entry.tempDelta || 0) !== 0 || !!entry.movementUndo;
                   const undoBtnHtml = hasUndoableDelta
                       ? `<button type="button" class="aer-undo-damage-btn" data-token-id="${entry.tokenId}" data-tooltip="Undo Applied Damage / Healing"><i class="fas fa-undo"></i></button>`
                       : "";
@@ -5017,8 +6289,8 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     const hpDelta = entry.hpDelta || 0;
                     const tempDelta = entry.tempDelta || 0;
 
-                    if (hpDelta !== 0 || tempDelta !== 0) {
-                        undoData[entry.tokenId] = { hpDelta, tempDelta, reverted: false };
+                    if (hpDelta !== 0 || tempDelta !== 0 || entry.movementUndo) {
+                        undoData[entry.tokenId] = { hpDelta, tempDelta, movement: entry.movementUndo || null, reverted: false };
                     }
 
                     const a = entry.audit || {
@@ -5084,6 +6356,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                     flags: {
                         [MODULE_ID]: {
                             isResolutionSummary: true,
+                            casterUserId: aoeData.casterUserId || null,
                             actionName: title,
                             origin: originItem ? originItem.uuid : null,
                             parsedResults: parserData,
@@ -5118,7 +6391,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             const hasTerrain = aoeFlags.terrainEffect === "difficult" || aoeFlags.terrainEffect === "greater";
             const hasPersistentRules = aoeFlags.rules && Object.values(aoeFlags.rules).some(r => ["tokenEnter", "tokenExit", "tokenMove", "turnStart", "turnEnd"].includes(r.context));
             
-            const shouldLinger = hasDuration || hasTerrain || hasPersistentRules;
+            const shouldLinger = hasDuration || hasTerrain || hasPersistentRules || !!aoeFlags.isSustained;
 
             if (boardDoc && !shouldLinger) {
                 const docName = boardDoc.documentName === "Region" ? "Region" : "Template";
@@ -5293,9 +6566,9 @@ async function createVisualBurst(doc, colorHex) {
 }
 
 // --- SHARED REGION TARGET SCANNER ---
-function getTokensInRegion(doc, originItem, overrideElevation = null) {
+function getTokensInRegion(doc, originItem, overrideElevation = null, variantId = null) {
     const regionObj = doc.object || canvas.regions.get(doc.id);
-    const itemFlags = originItem?.flags?.[MODULE_ID] || {};
+    const itemFlags = getEffectiveAoEFlags(originItem, variantId);
     const excludeCaster = !!itemFlags.excludeCaster;
     const casterActorId = originItem?.actor?.id;
 
@@ -5391,7 +6664,7 @@ async function generateTemplateCard(doc, cfg) {
     try {
         await new Promise(resolve => setTimeout(resolve, 300));
 
-        const itemFlags = cfg.originItem?.flags?.[MODULE_ID] || {};
+        const itemFlags = getEffectiveAoEFlags(cfg.originItem, cfg.variantId);
         const activeColor = (itemFlags.useCustomColor && itemFlags.customColor)
             ? itemFlags.customColor
             : (game.user.color?.css || game.user.color || "#3498db");
@@ -5411,23 +6684,36 @@ async function generateTemplateCard(doc, cfg) {
             ? ["tokenEnter", "tokenExit", "tokenMove", "tokenMoveIn", "tokenMoveOut", "tokenMoveWithin", "tokenTurnStart", "tokenTurnEnd"] 
             : [];
             
-        const terrainEffect = itemFlags.terrainEffect;
-        const hasDuration = !!cfg.hazardDuration;
-        const needsRegion = persistentRules.length > 0 || terrainEffect === "difficult" || terrainEffect === "greater" || hasDuration;
-
-        if (doc && doc.documentName === "Region" && needsRegion) {
-            if (game.user.isGM) {
-                const regionUpdates = {
-                    color: activeColor,
-                    visibility: CONST.REGION_VISIBILITY?.ALWAYS ?? 2,
-                    [`flags.${MODULE_ID}.isAoERegion`]: true,
-                    [`flags.${MODULE_ID}.originItemUuid`]: cfg.originItem.uuid,
-                    [`flags.${MODULE_ID}.persistentRules`]: persistentRules,
-                    [`flags.${MODULE_ID}.saveDC`]: cfg.saveDC,
-                    [`flags.${MODULE_ID}.duration`]: cfg.hazardDuration || null,
-                    [`flags.${MODULE_ID}.spawnRound`]: doc.getFlag(MODULE_ID, "spawnRound") ?? game.combat?.round,
-                    [`flags.${MODULE_ID}.spawnTurn`]: doc.getFlag(MODULE_ID, "spawnTurn") ?? game.combat?.turn
-                };
+            const terrainEffect = itemFlags.terrainEffect;
+            const hasDuration = !!cfg.hazardDuration;
+            const isSustained = !!itemFlags.isSustained;
+            const sustainRetrigger = !!itemFlags.sustainRetrigger;
+            const casterActorId = cfg.originItem?.actor?.id || null;
+            const needsRegion = persistentRules.length > 0 || terrainEffect === "difficult" || terrainEffect === "greater" || hasDuration || isSustained;
+    
+            if (doc && doc.documentName === "Region" && needsRegion) {
+                if (game.user.isGM) {
+                    const regionUpdates = {
+                        color: activeColor,
+                        visibility: CONST.REGION_VISIBILITY?.ALWAYS ?? 2,
+                        [`flags.${MODULE_ID}.isAoERegion`]: true,
+                        [`flags.${MODULE_ID}.originItemUuid`]: cfg.originItem?.uuid || null,
+                        [`flags.${MODULE_ID}.persistentRules`]: persistentRules,
+                        [`flags.${MODULE_ID}.saveDC`]: cfg.saveDC,
+                        [`flags.${MODULE_ID}.saveType`]: cfg.saveType || "reflex",
+                        [`flags.${MODULE_ID}.isBasicSave`]: cfg.isBasicSave ?? true,
+                        [`flags.${MODULE_ID}.itemName`]: cfg.itemName || cfg.originItem?.name || doc.name,
+                        [`flags.${MODULE_ID}.hazardDamage`]: cfg.hazardDamage || null,
+                        [`flags.${MODULE_ID}.castLevel`]: cfg.castLevel || 1,
+                        [`flags.${MODULE_ID}.variantId`]: cfg.variantId || null,
+                        [`flags.${MODULE_ID}.duration`]: cfg.hazardDuration || null,
+                        [`flags.${MODULE_ID}.isSustained`]: isSustained,
+                        [`flags.${MODULE_ID}.sustainRetrigger`]: sustainRetrigger,
+                        [`flags.${MODULE_ID}.casterActorId`]: casterActorId,
+                        [`flags.${MODULE_ID}.casterUserId`]: game.user.id,
+                        [`flags.${MODULE_ID}.spawnRound`]: doc.getFlag(MODULE_ID, "spawnRound") ?? game.combat?.round,
+                        [`flags.${MODULE_ID}.spawnTurn`]: doc.getFlag(MODULE_ID, "spawnTurn") ?? game.combat?.turn
+                    };
                 if (customElevation) regionUpdates.elevation = customElevation;
                 await doc.update(regionUpdates);
 
@@ -5463,6 +6749,16 @@ async function generateTemplateCard(doc, cfg) {
                     terrainEffect: terrainEffect || "none",
                     userColor: activeColor,
                     elevation: customElevation,
+                    saveType: cfg.saveType || "reflex",
+                    isBasicSave: cfg.isBasicSave ?? true,
+                    itemName: cfg.itemName || cfg.originItem?.name || doc.name,
+                    hazardDamage: cfg.hazardDamage || null,
+                    castLevel: cfg.castLevel || 1,
+                    variantId: cfg.variantId || null,
+                    isSustained: isSustained,
+                    sustainRetrigger: sustainRetrigger,
+                    casterActorId: casterActorId,
+                    casterUserId: game.user.id,
                     subscribedEvents: subscribedEvents
                 });
             }
@@ -5479,7 +6775,7 @@ async function generateTemplateCard(doc, cfg) {
 
         if (doc) {
             await new Promise(resolve => setTimeout(resolve, 250));
-            targetedTokens = getTokensInRegion(doc, cfg.originItem, customElevation);
+            targetedTokens = getTokensInRegion(doc, cfg.originItem, customElevation, cfg.variantId);
         } else if (cfg.preselectedTargets) {
             const excludeCaster = !!itemFlags.excludeCaster;
             const casterActorId = cfg.originItem?.actor?.id;
@@ -5490,7 +6786,7 @@ async function generateTemplateCard(doc, cfg) {
 
         targetedTokens = targetedTokens.map(t => t.document ? t.document : t).filter(Boolean);
 
-        const shouldLinger = persistentRules.length > 0 || terrainEffect === "difficult" || terrainEffect === "greater" || hasDuration;
+        const shouldLinger = persistentRules.length > 0 || terrainEffect === "difficult" || terrainEffect === "greater" || hasDuration || isSustained;
         if (targetedTokens.length === 0) { 
             ui.notifications.info("AoE Easy Resolve | No targets initially caught or selected."); 
             if (!shouldLinger && doc) {
@@ -5579,8 +6875,8 @@ async function generateTemplateCard(doc, cfg) {
         const isVoid = itemTraits.includes("void") || itemTraits.includes("negative");
         const isHealingTrait = itemTraits.includes("healing");
 
-        const enemyBaseEffect = cfg.originItem?.flags?.[MODULE_ID]?.enemyBaseEffect || "standard";
-        const allyBaseEffect = cfg.originItem?.flags?.[MODULE_ID]?.allyBaseEffect || "standard";
+        const enemyBaseEffect = itemFlags.enemyBaseEffect || "standard";
+        const allyBaseEffect = itemFlags.allyBaseEffect || "standard";
         const casterAlliance = cfg.originItem?.actor?.alliance || "party";
         const thrallHelperActive = isThrallHelperActive();
 const cardName = cfg.itemName || cfg.originItem?.name || "";
@@ -5631,8 +6927,8 @@ const enableNativeMastery = !isThrallHandled && hasMasteryOfLifeAndDeath(cfg.ori
             };
         });
 //const itemFlags = cfg.originItem?.flags?.[MODULE_ID] || {};
-        const hasNativeSave = !!(cfg.originItem?.system?.defense?.save?.statistic);
-        const noSave = !itemFlags.useOverride && !hasNativeSave;
+const hasNativeSave = !!(cfg.originItem?.system?.defense?.save?.statistic);
+const noSave = !!itemFlags.noSave || (!itemFlags.useOverride && !hasNativeSave);
 
         // --- INTERCEPTOR: PRE-RENDER ---
         let payload = {
@@ -5657,6 +6953,7 @@ const enableNativeMastery = !isThrallHandled && hasMasteryOfLifeAndDeath(cfg.ori
             saveDC: payload.saveDC,
             noSave: payload.noSave,
             pendingReview: gmReviewMode,
+            gmNote: itemFlags.gmNote || null,
             templateId: doc ? doc.id : null,
             damageTotal: null
         }, true);
@@ -5665,15 +6962,19 @@ const enableNativeMastery = !isThrallHandled && hasMasteryOfLifeAndDeath(cfg.ori
             htmlContent = tauntNoticeHtml + htmlContent;
         }
 
+        const originPoint = getRegionOriginPoint(doc, cfg.originItem);
         const cardFlags = {
             templateId: doc ? doc.id : null,
             documentName: doc ? doc.documentName : "ManualTarget",
+            originPoint: originPoint,
             itemUuid: cfg.originItem ? cfg.originItem.uuid : null,
+            variantId: cfg.variantId || null,
             itemName: payload.itemName,
             saveType: payload.saveType,
             saveDC: payload.saveDC,
             noSave: payload.noSave,
             pendingReview: gmReviewMode,
+            gmNote: itemFlags.gmNote || null,
             hasMasteryToggle: enableNativeMastery,
             casterUserId: game.user.id,
             isBasicSave: cfg.isBasicSave,
@@ -5718,10 +7019,12 @@ const executeShapeProcessing = async (doc) => {
             window.aoeEasyResolveCache = null; 
 
             const docSysFlags = getSystemFlags(doc);
+            const regionVariantId = doc.getFlag(MODULE_ID, "variantId") || null;
+
             if (!cache && docSysFlags.origin?.uuid) {
                 const originItem = await resolveOriginUuid(docSysFlags.origin.uuid);
                 if (originItem) {
-                    const aoeFlags = originItem.flags?.[MODULE_ID] || {};
+                    const aoeFlags = getEffectiveAoEFlags(originItem, regionVariantId);
                     let finalDC = aoeFlags.useOverride 
                         ? getSystemSaveDC(originItem, aoeFlags.dcType, aoeFlags.saveDC) 
                         : (originItem.system?.defense?.save?.dc?.value || getSystemSaveDC(originItem, "spell"));
@@ -5729,10 +7032,11 @@ const executeShapeProcessing = async (doc) => {
                     
                     cache = {
                         item: originItem,
-                        name: originItem.name,
-                        dc: finalDC,
+                        variantId: regionVariantId,
+                        name: aoeFlags._variantLabel ? `${originItem.name} (${aoeFlags._variantLabel})` : originItem.name,
+                        dc: aoeFlags.noSave ? null : finalDC,
                         type: finalType,
-                        hazardDuration: aoeFlags.hazardDuration || null,
+                        hazardDuration: aoeFlags.hazardDuration || (aoeFlags.isSustained ? "sustained" : null),
                         originMessageId: docSysFlags.messageId || null,
                         castLevel: docSysFlags.origin?.castRank || docSysFlags.origin?.castLevel || resolveCastRank(originItem)
                     };
@@ -5741,11 +7045,12 @@ const executeShapeProcessing = async (doc) => {
 
             if (!cache) return; 
 
+            const activeVariantId = cache.variantId || regionVariantId || null;
             const originItem = cache.item;
             if (originItem) {
                 if (originItem.getFlag(MODULE_ID, "ignoreAoE")) return;
 
-                const aoeFlags = originItem.flags?.[MODULE_ID] || {};
+                const aoeFlags = getEffectiveAoEFlags(originItem, activeVariantId);
                 const hasNativeSave = !!(originItem.system?.defense?.save?.statistic);
                 const hasNativeDamage = !!(originItem.system?.damage && Object.keys(originItem.system.damage).length > 0);
                 
@@ -5753,11 +7058,14 @@ const executeShapeProcessing = async (doc) => {
                                      aoeFlags.useCustomDamage || 
                                      aoeFlags.provideTemplate || 
                                      (aoeFlags.rules && Object.keys(aoeFlags.rules).length > 0) || 
+                                     (aoeFlags.variants && Object.keys(aoeFlags.variants).length > 0) ||
                                      aoeFlags.enableMultiTarget ||
                                      aoeFlags.isAreaDamage ||
                                      hasNativeSave ||
                                      hasNativeDamage ||
                                      aoeFlags.hazardDuration || 
+                                     aoeFlags.isSustained ||
+                                     aoeFlags.gmNote ||
                                      aoeFlags.terrainEffect === "difficult" || 
                                      aoeFlags.terrainEffect === "greater";
                 if (!isConfigured) {
@@ -5768,14 +7076,16 @@ const executeShapeProcessing = async (doc) => {
 
             let saveType = cache.type || "reflex"; 
             let saveDC = cache.dc;
-            let isBasicSave = true;
+            let isBasicSave = cache.isBasicSave ?? true;
 
             if (originItem) {
-                isBasicSave = originItem.system?.defense?.save?.basic ?? true;
-                const aoeFlags = originItem.flags?.[MODULE_ID];
+                if (cache.isBasicSave === undefined) {
+                    isBasicSave = originItem.system?.defense?.save?.basic ?? true;
+                }
+                const aoeFlags = getEffectiveAoEFlags(originItem, activeVariantId);
                 if (aoeFlags && aoeFlags.useOverride) {
                     saveType = aoeFlags.saveType || saveType;
-                    saveDC = getSystemSaveDC(originItem, aoeFlags.dcType, aoeFlags.saveDC) || saveDC;
+                    saveDC = aoeFlags.noSave ? null : (getSystemSaveDC(originItem, aoeFlags.dcType, aoeFlags.saveDC) || saveDC);
                     if (aoeFlags.isBasicSave !== undefined) isBasicSave = aoeFlags.isBasicSave;
                 }
             }
@@ -5786,6 +7096,7 @@ const executeShapeProcessing = async (doc) => {
                 saveDC: saveDC, 
                 isBasicSave: isBasicSave, 
                 originItem: originItem, 
+                variantId: activeVariantId,
                 hazardDamage: cache.hazardDamage || null,
                 hazardDuration: cache.hazardDuration || null,
                 originMessageId: cache.originMessageId,
@@ -5844,10 +7155,8 @@ Hooks.on("updateCombat", async (combat, changed, options, userId) => {
     const targetScene = combat.scene || canvas.scene;
     if (!targetScene) return;
 
-    const aoeRegions = targetScene.regions.filter(r => r.getFlag(MODULE_ID, "isAoERegion") && r.getFlag(MODULE_ID, "duration"));
-    if (aoeRegions.length === 0) return;
-
     const currentTurn = combat.turn ?? 0;
+    const aoeRegions = targetScene.regions.filter(r => r.getFlag(MODULE_ID, "isAoERegion") && r.getFlag(MODULE_ID, "duration"));
 
     for (let region of aoeRegions) {
         const duration = parseInt(region.getFlag(MODULE_ID, "duration"));
@@ -5875,5 +7184,61 @@ Hooks.on("updateCombat", async (combat, changed, options, userId) => {
                 console.error("AoE Easy Resolve | Failed to delete region", e);
             }
         }
+    }
+    // --- SUSTAINED ZONE TURN PROMPT ---
+    const activeActorId = combat.combatant?.actorId;
+    if (!activeActorId) return;
+
+    const sustainedRegions = targetScene.regions.filter(r =>
+        r.getFlag(MODULE_ID, "isAoERegion") &&
+        r.getFlag(MODULE_ID, "isSustained") &&
+        r.getFlag(MODULE_ID, "casterActorId") === activeActorId
+    );
+
+    for (let region of sustainedRegions) {
+        const spawnRound = region.getFlag(MODULE_ID, "spawnRound");
+        const spawnTurn = region.getFlag(MODULE_ID, "spawnTurn");
+        if (spawnRound === combat.round && (spawnTurn ?? 0) === currentTurn) continue;
+
+        const lastPrompted = region.getFlag(MODULE_ID, "lastSustainPromptRound");
+        if (lastPrompted === combat.round) continue;
+
+        await region.setFlag(MODULE_ID, "lastSustainPromptRound", combat.round);
+
+        const rName = region.getFlag(MODULE_ID, "itemName") || region.name;
+        const canRetrigger = !!region.getFlag(MODULE_ID, "sustainRetrigger");
+        const casterUserId = region.getFlag(MODULE_ID, "casterUserId");
+        const gmIds = game.users.filter(u => u.isGM).map(u => u.id);
+        const whisperIds = [...new Set([...gmIds, ...(casterUserId ? [casterUserId] : [])])];
+
+        const retriggerBtn = canRetrigger
+            ? `<button type="button" class="aer-sustain-action-btn" data-sustain-action="rescan" style="flex:1;"><i class="fas fa-sync-alt"></i> Sustain &amp; Re-Scan</button>`
+            : "";
+
+        await ChatMessage.create({
+            speaker: ChatMessage.getSpeaker({ actor: combat.combatant?.actor }),
+            whisper: whisperIds,
+            content: `
+                <div class="aoe-easy-resolve-card">
+                    <header class="aer-chat-header" style="margin-bottom: 6px;">
+                        <h2 style="font-size: 1.15em;">${rName}</h2>
+                        <div style="font-size: 0.85em; color: #f1c40f;">Sustained Zone - Round ${combat.round}</div>
+                    </header>
+                    <div style="display: flex; gap: 4px; flex-wrap: wrap;">
+                        <button type="button" class="aer-sustain-action-btn" data-sustain-action="sustain" style="flex:1; background: rgba(46, 204, 113, 0.2); border-color: #2ecc71;"><i class="fas fa-check"></i> Sustain</button>
+                        ${retriggerBtn}
+                        <button type="button" class="aer-sustain-action-btn" data-sustain-action="dismiss" style="flex:1; background: rgba(231, 76, 60, 0.2); border-color: #e74c3c;"><i class="fas fa-times"></i> Dismiss</button>
+                    </div>
+                </div>
+            `,
+            flags: {
+                [MODULE_ID]: {
+                    isSustainPrompt: true,
+                    sceneId: targetScene.id,
+                    regionId: region.id,
+                    casterUserId: casterUserId
+                }
+            }
+        });
     }
 });

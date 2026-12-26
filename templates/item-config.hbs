@@ -334,6 +334,30 @@
         <section class="aer-config-body aer-tab-content">
             <!-- TAB 1: BLAST & MATH -->
             <div class="tab" data-tab="blast">
+                {{#if variants.length}}
+                <div class="aer-section-card">
+                    <h4 style="margin: 0 0 6px 0; font-size: 0.92em; color: var(--aer-accent-purple-text);">
+                        <i class="fas fa-layer-group"></i> Ability Variants ({{variants.length}})
+                    </h4>
+                    <div style="display: flex; flex-direction: column; gap: 4px;">
+                        {{#each variants as |v|}}
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; background: rgba(128,128,128,0.1); border-radius: 4px;">
+                            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                <strong>{{v.label}}</strong>
+                                {{#if v.templateType}}<span class="aer-type-tag">{{v.templateDistance}}ft {{v.templateType}}</span>{{/if}}
+                                {{#if v.enableMultiTarget}}<span class="aer-type-tag">Multi-Target</span>{{/if}}
+                                {{#if v.saveType}}<span class="aer-meta-tag">{{v.saveType}}</span>{{/if}}
+                                {{#if v.baseDamage}}<span class="aer-meta-tag aer-meta-persist">{{v.baseDamage}}</span>{{/if}}
+                            </div>
+                            <button type="button" data-action="deleteVariant" data-variant-id="{{v.id}}" title="Remove Variant" style="flex: 0 0 auto; width: auto; padding: 2px 6px; color: var(--aer-danger);">
+                                <i class="fas fa-trash"></i>
+                            </button>
+                        </div>
+                        {{/each}}
+                    </div>
+                </div>
+                {{/if}}
+
                 <div class="aer-section-card">
                     <div class="aer-section-title">Saving Throw &amp; Math</div>
                     <div class="aer-field-row">
@@ -379,6 +403,19 @@
                             <input type="number" step="0.5" name="flags.aoe-easy-resolve.multipliers.failure" value="{{multipliers.failure}}" placeholder="1">
                             <span class="aer-mult-tag">CF</span>
                             <input type="number" step="0.5" name="flags.aoe-easy-resolve.multipliers.criticalFailure" value="{{multipliers.criticalFailure}}" placeholder="2">
+                        </div>
+                    </div>
+                    <div class="aer-field-row">
+                        <label title="Persistent damage multipliers per degree of success">Persistent Mult.</label>
+                        <div class="aer-field-controls aer-mult-row">
+                            <span class="aer-mult-tag">CS</span>
+                            <input type="number" step="0.5" name="flags.aoe-easy-resolve.persistentMultipliers.criticalSuccess" value="{{persistentMultipliers.criticalSuccess}}" placeholder="0">
+                            <span class="aer-mult-tag">S</span>
+                            <input type="number" step="0.5" name="flags.aoe-easy-resolve.persistentMultipliers.success" value="{{persistentMultipliers.success}}" placeholder="0">
+                            <span class="aer-mult-tag">F</span>
+                            <input type="number" step="0.5" name="flags.aoe-easy-resolve.persistentMultipliers.failure" value="{{persistentMultipliers.failure}}" placeholder="1">
+                            <span class="aer-mult-tag">CF</span>
+                            <input type="number" step="0.5" name="flags.aoe-easy-resolve.persistentMultipliers.criticalFailure" value="{{persistentMultipliers.criticalFailure}}" placeholder="2">
                         </div>
                     </div>
                 </div>
@@ -484,6 +521,19 @@
                             </select>
                         </div>
                     </div>
+                    <div class="aer-field-row">
+                        <label>Sustained Zone</label>
+                        <div class="aer-field-controls aer-inline-checks">
+                            <label class="aer-check-label">
+                                <input type="checkbox" name="flags.aoe-easy-resolve.isSustained" {{checked isSustained}}>
+                                <span>Prompt on Caster Turn</span>
+                            </label>
+                            <label class="aer-check-label">
+                                <input type="checkbox" name="flags.aoe-easy-resolve.sustainRetrigger" {{checked sustainRetrigger}}>
+                                <span>Allow Re-Scan</span>
+                            </label>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="aer-section-card">
@@ -528,7 +578,14 @@
             <!-- TAB 3: RULES ENGINE -->
             <div class="tab" data-tab="rules">
                 <p class="aer-notes">Define conditional triggers based on roll outcomes, region movement, and target traits.</p>
-
+<div class="aer-section-card">
+                    <div class="aer-field-row">
+                        <label title="Reminder banner displayed to GM and caster on save and summary cards">GM / Caster Note</label>
+                        <div class="aer-field-controls">
+                            <input type="text" name="flags.aoe-easy-resolve.gmNote" value="{{gmNote}}" placeholder="Optional reminder for secondary mechanics or manual riders" class="aer-grow">
+                        </div>
+                    </div>
+                </div>
                 {{#each processedRules as |rule|}}
                 <div class="aer-rule-card">
                     <a data-action="deleteRule" data-index="{{rule.index}}" class="aer-rule-delete" title="Delete Rule"><i class="fas fa-trash"></i></a>
@@ -581,7 +638,7 @@
                     </div>
 
                     <div class="aer-field-row">
-                        <label>Bonus Damage</label>
+                        <label>Bonus / Persistent Dmg</label>
                         <div class="aer-field-controls">
                             <input type="text" name="flags.aoe-easy-resolve.rules.{{rule.index}}.damageFormula" value="{{rule.damageFormula}}" placeholder="e.g. 1d6" class="aer-grow">
                             <select name="flags.aoe-easy-resolve.rules.{{rule.index}}.damageType" class="aer-grow">
@@ -589,6 +646,41 @@
                                 <option value="{{this.key}}" {{this.selected}}>{{this.label}}</option>
                                 {{/each}}
                             </select>
+                            <label class="aer-check-label" title="Apply as Persistent Damage condition">
+                                <input type="checkbox" name="flags.aoe-easy-resolve.rules.{{rule.index}}.isPersistent" {{checked rule.isPersistent}}>
+                                <span>Persist</span>
+                            </label>
+                            <input type="number" name="flags.aoe-easy-resolve.rules.{{rule.index}}.persistentDC" value="{{rule.persistentDC}}" placeholder="DC" title="Persistent Flat Check DC (default 15)" class="aer-num-sm">
+                        </div>
+                    </div>
+
+                    <div class="aer-field-row">
+                        <label>Forced Movement</label>
+                        <div class="aer-field-controls">
+                            <select name="flags.aoe-easy-resolve.rules.{{rule.index}}.moveDirection" class="aer-grow">
+                                <option value="" {{#if rule.moveNone}}selected{{/if}}>None</option>
+                                <option value="push" {{#if rule.movePush}}selected{{/if}}>Push Away</option>
+                                <option value="pull" {{#if rule.movePull}}selected{{/if}}>Pull Toward</option>
+                            </select>
+                            <input type="number" name="flags.aoe-easy-resolve.rules.{{rule.index}}.moveDistance" value="{{rule.moveDistance}}" placeholder="ft" class="aer-num-input">
+                            <span class="aer-unit">ft.</span>
+                        </div>
+                    </div>
+
+                    {{#if rule.customEffectName}}
+                    <div class="aer-field-row">
+                        <label>Custom Effect</label>
+                        <div class="aer-field-controls">
+                            <span class="aer-chip-condition"><i class="fas fa-sparkles"></i> {{rule.customEffectName}}</span>
+                            <input type="hidden" name="flags.aoe-easy-resolve.rules.{{rule.index}}.customEffectJson" value="{{rule.customEffectJson}}">
+                        </div>
+                    </div>
+                    {{/if}}
+
+                    <div class="aer-field-row">
+                        <label>Outcome Note</label>
+                        <div class="aer-field-controls">
+                            <input type="text" name="flags.aoe-easy-resolve.rules.{{rule.index}}.note" value="{{rule.note}}" placeholder="Optional reminder chip on matching targets (e.g. disease DC/stages)" class="aer-grow">
                         </div>
                     </div>
 

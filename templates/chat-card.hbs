@@ -17,7 +17,14 @@
         </button>
       </div>
     {{/if}}
-  </header>
+ </header>
+
+  {{#if gmNote}}
+    <div class="aer-gm-note-banner">
+      <i class="fas fa-sticky-note"></i>
+      <span>{{gmNote}}</span>
+    </div>
+  {{/if}}
 
   <div class="aer-targets-section">
     {{#each targets}}
