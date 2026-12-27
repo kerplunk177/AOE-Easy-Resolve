@@ -44,7 +44,7 @@
             {{else if ../noSave}}
               <span style="font-weight: bold; color: var(--aer-danger); font-size: 0.9em;">Auto-Hit</span>
             {{else if hasRolled}}
-              <span style="font-weight: bold; font-size: 1.1em;" data-tooltip="{{rollTooltip}}" data-tooltip-direction="UP">{{rollTotal}}</span>
+              <span class="aer-save-roll-total" style="font-weight: bold; font-size: 1.1em;" data-tooltip="{{rollTooltip}}" data-tooltip-direction="UP">{{rollTotal}}</span>
               <div style="display: flex; align-items: center; gap: 4px;">
                 {{#if ../isGM}}
                   <button class="step-dos-btn aer-btn-dos" data-token-id="{{id}}" data-direction="down" data-tooltip="{{localize 'AOE.Chat.DecreaseDos'}}"><i class="fas fa-chevron-down"></i></button>

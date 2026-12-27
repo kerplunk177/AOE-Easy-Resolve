@@ -2096,6 +2096,48 @@ function getClientReceiptPermissions(tokenId) {
     return { showIcon, showFull, canPopout, maskRowText };
 }
 
+function isFriendlyOrOwnedToken(token) {
+    if (!token?.actor) return false;
+    return !!(token.actor.isOwner || token.actor.hasPlayerOwner || token.actor.alliance === "party");
+}
+
+function shouldMaskEnemyName(tokenId) {
+    if (game.user.isGM) return false;
+    const mode = game.settings.get(MODULE_ID, "hideEnemyNames") || "never";
+    if (mode === "never") return false;
+
+    const token = canvas.tokens?.get(tokenId);
+    if (token && isFriendlyOrOwnedToken(token)) return false;
+
+    if (mode === "always") return true;
+    if (mode === "token") {
+        if (!token?.document) return false;
+        const modes = CONST.TOKEN_DISPLAY_MODES || { HOVER: 30, ALWAYS: 50 };
+        return token.document.displayName !== modes.HOVER && token.document.displayName !== modes.ALWAYS;
+    }
+    return false;
+}
+
+function getEnemySaveVisibility(tokenId) {
+    if (game.user.isGM) return "full";
+    const mode = game.settings.get(MODULE_ID, "hideEnemySaveRolls") || "never";
+    if (mode === "never") return "full";
+
+    const token = canvas.tokens?.get(tokenId);
+    if (token && isFriendlyOrOwnedToken(token)) return "full";
+
+    if (mode === "hideAll") return "hideAll";
+    if (mode === "hideBreakdown") return "hideBreakdown";
+    if (mode === "pf2e") {
+        let showBreakdowns = false;
+        try { showBreakdowns = !!game.settings.get(game.system.id, "metagame_showBreakdowns"); } catch (e) {
+            try { showBreakdowns = !!game.settings.get("pf2e", "metagame_showBreakdowns"); } catch (e2) {}
+        }
+        return showBreakdowns ? "full" : "hideBreakdown";
+    }
+    return "full";
+}
+
 function buildHoverTooltipHtml(record, showFull, canPopout) {
     if (!record) return "";
     const rows = [];
@@ -2918,6 +2960,35 @@ Hooks.once("init", async function () {
         default: "never"
     });
 
+    game.settings.register(MODULE_ID, "hideEnemyNames", {
+        name: "Hide Enemy Names on Cards (Players)",
+        hint: "Obfuscates non-party enemy names as 'Unknown Creature' on AoE save cards and Resolution Summaries for players (hovering still highlights the token on the canvas).",
+        scope: "world",
+        config: true,
+        type: String,
+        choices: {
+            never: "Never (Always Show Token Names)",
+            token: "Respect Token Name Visibility (Hide unless Hover/Always)",
+            always: "Always Hide Enemy Names ('Unknown Creature')"
+        },
+        default: "never"
+    });
+
+    game.settings.register(MODULE_ID, "hideEnemySaveRolls", {
+        name: "Hide Enemy Save Totals & Modifiers (Players)",
+        hint: "Hides enemy saving throw totals and/or modifier breakdown tooltips on AoE save cards for players, leaving only the degree of success.",
+        scope: "world",
+        config: true,
+        type: String,
+        choices: {
+            never: "Never (Show Roll Totals & Modifier Breakdowns)",
+            pf2e: "Mirror System Breakdown Setting (Hide Breakdown Only)",
+            hideBreakdown: "Hide Modifier Breakdown Tooltip Only (Keep Total)",
+            hideAll: "Hide Roll Total & Breakdown (Show Save Result Only)"
+        },
+        default: "never"
+    });
+
     game.settings.register(MODULE_ID, "allowPlayerAgentConfig", {
         name: "Allow Players to Use External AoE Configuration API",
         hint: "When disabled (default), only GMs can apply AoE Easy Resolve configurations through the module's public Agent API. When enabled, players may configure items on actors they own.",
@@ -3579,7 +3650,8 @@ class AoEDamageAuditApp extends HandlebarsApplicationMixin(ApplicationV2) {
     }
 
     get title() {
-        return `Damage Audit: ${this.record?.tokenName || "Target"}`;
+        const displayName = shouldMaskEnemyName(this.tokenId) ? "Unknown Creature" : (this.record?.tokenName || "Target");
+        return `Damage Audit: ${displayName}`;
     }
 
     static DEFAULT_OPTIONS = {
@@ -3645,6 +3717,7 @@ class AoEDamageAuditApp extends HandlebarsApplicationMixin(ApplicationV2) {
 
         return {
             ...r,
+            tokenName: shouldMaskEnemyName(this.tokenId) ? "Unknown Creature" : r.tokenName,
             outcomeBadge,
             badgeClass,
             hasRolled: r.rolledInstances?.length > 0,
@@ -4467,6 +4540,10 @@ if (message.getFlag(MODULE_ID, "isResolutionSummary")) {
         const perms = getClientReceiptPermissions(tokenId);
         const $icon = $row.find(".aer-info-icon");
 
+        if (shouldMaskEnemyName(tokenId)) {
+            $row.find(".aer-target-name").text("Unknown Creature").attr("title", "Unknown Creature");
+        }
+
         if (perms.maskRowText && record) {
             const $text = $row.find(".aer-receipt-text");
             if (record.mode === "immune") $text.html(`<span style="font-weight: bold; color: #888;">Immune</span>`);
@@ -4576,6 +4653,22 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
             $html.find(".roll-damage-btn").hide();
             $html.find(".aer-gm-note-banner").hide();
         }
+
+        $html.find(".target-row").each((i, rowEl) => {
+            const $row = $(rowEl);
+            const tokenId = rowEl.dataset.tokenId;
+
+            if (shouldMaskEnemyName(tokenId)) {
+                $row.find(".aer-target-name").text("Unknown Creature").attr("title", "Unknown Creature");
+            }
+
+            const saveVis = getEnemySaveVisibility(tokenId);
+            if (saveVis === "hideAll") {
+                $row.find(".aer-save-roll-total").remove();
+            } else if (saveVis === "hideBreakdown") {
+                $row.find(".aer-save-roll-total").removeAttr("data-tooltip").removeAttr("data-tooltip-direction");
+            }
+        });
     }
 
     $html.find(".confirm-broadcast-btn").off("click").on("click", async (event) => {
@@ -5353,7 +5446,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
         const hasDamage = aoeData.hazardDamage || (originItem?.system?.damage && Object.keys(originItem.system.damage).length > 0);
         const extraRollOptions = [];
         
-        const isAreaEffect = !!(aoeData.templateId || originItem?.flags?.[MODULE_ID]?.isAreaDamage);
+        const isAreaEffect = !!(aoeData.templateId || getEffectiveAoEFlags(originItem, aoeData.variantId)?.isAreaDamage);
         if (saveType === "reflex") {
             if (isAreaEffect) extraRollOptions.push("area-effect");
             if (hasDamage) extraRollOptions.push("damaging-effect");
@@ -5443,7 +5536,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             rollOptions.item = pf2eOriginItem;
             if (pf2eOriginItem.actor) rollOptions.origin = pf2eOriginItem.actor;
         }
-        const isAreaEffect = !!(aoeData.templateId || originItem?.flags?.[MODULE_ID]?.isAreaDamage);
+        const isAreaEffect = !!(aoeData.templateId || getEffectiveAoEFlags(originItem, aoeData.variantId)?.isAreaDamage);
       if (saveType === "reflex") {
           if (isAreaEffect) rollOptions.extraRollOptions.push("area-effect");
           if (hasDamage) rollOptions.extraRollOptions.push("damaging-effect");
@@ -5524,7 +5617,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             if (pf2eOriginItem.actor) rollOptions.origin = pf2eOriginItem.actor;
         }
         
-        const isAreaEffect = !!(aoeData.templateId || originItem?.flags?.[MODULE_ID]?.isAreaDamage);
+        const isAreaEffect = !!(aoeData.templateId || getEffectiveAoEFlags(originItem, aoeData.variantId)?.isAreaDamage);
       let extraTraits = ["fortune"];
       if (saveType === "reflex") {
           if (isAreaEffect) extraTraits.push("area-effect");
@@ -5580,20 +5673,36 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
         }
     });
 
-    // --- RETROACTIVE COVER INJECTION & HANDLER ---
+    // --- RETROACTIVE COVER INJECTION & HERO POINT VISIBILITY ---
     if (aoeData.saveType === "reflex") {
         $html.find(".hero-point-btn").each((idx, el) => {
             const tokenId = el.dataset.tokenId;
+            const token = canvas.tokens?.get(tokenId);
             const targetData = aoeData.targets[tokenId];
-            if (targetData && targetData.hasRolled) {
+            const canToggleCover = isGM || !!token?.actor?.isOwner;
+
+            if (canToggleCover && targetData && targetData.hasRolled) {
                 const coverActive = targetData.hasCover ? "aer-cover-active" : "";
                 const coverHtml = `<button type="button" class="aer-cover-btn ${coverActive}" data-token-id="${tokenId}" title="Toggle Take Cover (+2)"><i class="fas fa-shield-alt"></i></button>`;
-                
-                if ($(el).siblings('.aer-cover-btn').length === 0) {$(el).after(coverHtml);
+
+                if ($(el).siblings(".aer-cover-btn").length === 0) {
+                    $(el).after(coverHtml);
                 }
             }
         });
     }
+
+    $html.find(".hero-point-btn").each((idx, el) => {
+        const tokenId = el.dataset.tokenId;
+        const token = canvas.tokens?.get(tokenId);
+        const canUseHeroPoint = !!(token?.actor?.isOwner && token.actor.system?.resources?.heroPoints);
+
+        if (!canUseHeroPoint) {
+            const $actionBar = $(el).parent();
+            $(el).remove();
+            if ($actionBar.children().length === 0) $actionBar.remove();
+        }
+    });
 
     $html.find(".aer-cover-btn").off("click").on("click", async (event) => {
         event.preventDefault();
