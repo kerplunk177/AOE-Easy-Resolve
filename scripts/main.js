@@ -2043,13 +2043,14 @@ function extractRolledInstances(pf2eDamageRoll) {
     });
 }
 
-function getClientReceiptPermissions(tokenId) {
+function getClientReceiptPermissions(tokenId, fallbackRecord = null) {
     if (game.user.isGM) {
         return { showIcon: true, showFull: true, canPopout: true, maskRowText: false };
     }
 
-    const token = canvas.tokens?.get(tokenId);
-    const isOwned = !!(token?.actor?.isOwner);
+    const tokenDoc = resolveSceneTokenDoc(tokenId);
+    const isOwned = !!(tokenDoc?.actor?.isOwner);
+    const isParty = !!(fallbackRecord?.isParty || isFriendlyOrOwnedToken(tokenDoc));
 
     const mode = game.settings.get(MODULE_ID, "playerBreakdownMode") || "pf2e";
     const maskMode = game.settings.get(MODULE_ID, "maskEnemyDamageText") || "never";
@@ -2088,7 +2089,7 @@ function getClientReceiptPermissions(tokenId) {
     }
 
     let maskRowText = false;
-    if (!isOwned) {
+    if (!isOwned && !isParty) {
         if (maskMode === "always") maskRowText = true;
         else if (maskMode === "pf2e" && !pf2eShowResults) maskRowText = true;
     }
@@ -2096,35 +2097,58 @@ function getClientReceiptPermissions(tokenId) {
     return { showIcon, showFull, canPopout, maskRowText };
 }
 
-function isFriendlyOrOwnedToken(token) {
-    if (!token?.actor) return false;
-    return !!(token.actor.isOwner || token.actor.hasPlayerOwner || token.actor.alliance === "party");
+function resolveSceneTokenDoc(tokenId) {
+    if (!tokenId) return null;
+    return canvas.scene?.tokens?.get(tokenId) || canvas.tokens?.get(tokenId)?.document || null;
 }
 
-function shouldMaskEnemyName(tokenId) {
-    if (game.user.isGM) return false;
-    const mode = game.settings.get(MODULE_ID, "hideEnemyNames") || "never";
-    if (mode === "never") return false;
+function isFriendlyOrOwnedToken(tokenOrDoc) {
+    if (!tokenOrDoc) return false;
+    const tokenDoc = tokenOrDoc.document || tokenOrDoc;
+    const actor = tokenOrDoc.actor || tokenDoc?.actor;
+    const friendlyDisp = CONST.TOKEN_DISPOSITIONS?.FRIENDLY ?? 1;
+    const hostileDisp = CONST.TOKEN_DISPOSITIONS?.HOSTILE ?? -1;
 
-    const token = canvas.tokens?.get(tokenId);
-    if (token && isFriendlyOrOwnedToken(token)) return false;
+    if (tokenDoc?.disposition === friendlyDisp) return true;
+    if (!actor) return false;
+    if (actor.isOwner || actor.hasPlayerOwner) return true;
 
-    if (mode === "always") return true;
-    if (mode === "token") {
-        if (!token?.document) return false;
-        const modes = CONST.TOKEN_DISPLAY_MODES || { HOVER: 30, ALWAYS: 50 };
-        return token.document.displayName !== modes.HOVER && token.document.displayName !== modes.ALWAYS;
+    const alliance = actor.alliance ?? actor.system?.details?.alliance;
+    if (alliance === "party") return true;
+    if (["character", "familiar"].includes(actor.type) && alliance !== "opposition" && tokenDoc?.disposition !== hostileDisp) {
+        return true;
     }
     return false;
 }
 
-function getEnemySaveVisibility(tokenId) {
+function shouldMaskEnemyName(tokenId, fallbackRecord = null) {
+    if (game.user.isGM) return false;
+    const mode = game.settings.get(MODULE_ID, "hideEnemyNames") || "never";
+    if (mode === "never") return false;
+
+    if (fallbackRecord?.isParty) return false;
+
+    const tokenDoc = resolveSceneTokenDoc(tokenId);
+    if (tokenDoc && isFriendlyOrOwnedToken(tokenDoc)) return false;
+
+    if (mode === "always") return true;
+    if (mode === "token") {
+        if (!tokenDoc) return false;
+        const modes = CONST.TOKEN_DISPLAY_MODES || { HOVER: 30, ALWAYS: 50 };
+        return tokenDoc.displayName !== modes.HOVER && tokenDoc.displayName !== modes.ALWAYS;
+    }
+    return false;
+}
+
+function getEnemySaveVisibility(tokenId, fallbackRecord = null) {
     if (game.user.isGM) return "full";
     const mode = game.settings.get(MODULE_ID, "hideEnemySaveRolls") || "never";
     if (mode === "never") return "full";
 
-    const token = canvas.tokens?.get(tokenId);
-    if (token && isFriendlyOrOwnedToken(token)) return "full";
+    if (fallbackRecord?.isParty) return "full";
+
+    const tokenDoc = resolveSceneTokenDoc(tokenId);
+    if (tokenDoc && isFriendlyOrOwnedToken(tokenDoc)) return "full";
 
     if (mode === "hideAll") return "hideAll";
     if (mode === "hideBreakdown") return "hideBreakdown";
@@ -2255,6 +2279,7 @@ async function generateReactiveSaveCard(tokenDoc, originItem, regionDoc, customH
         id: tokenDoc.id,
         name: tokenDoc.name,
         img: tokenDoc.texture?.src || tokenDoc.document?.texture?.src || "icons/svg/mystery-man.svg",
+        isParty: isFriendlyOrOwnedToken(tokenDoc),
         hasRolled: false, 
         rollTotal: null, 
         degreeOfSuccess: null,
@@ -3650,7 +3675,7 @@ class AoEDamageAuditApp extends HandlebarsApplicationMixin(ApplicationV2) {
     }
 
     get title() {
-        const displayName = shouldMaskEnemyName(this.tokenId) ? "Unknown Creature" : (this.record?.tokenName || "Target");
+        const displayName = shouldMaskEnemyName(this.tokenId, this.record) ? "Unknown Creature" : (this.record?.tokenName || "Target");
         return `Damage Audit: ${displayName}`;
     }
 
@@ -3717,7 +3742,7 @@ class AoEDamageAuditApp extends HandlebarsApplicationMixin(ApplicationV2) {
 
         return {
             ...r,
-            tokenName: shouldMaskEnemyName(this.tokenId) ? "Unknown Creature" : r.tokenName,
+            tokenName: shouldMaskEnemyName(this.tokenId, this.record) ? "Unknown Creature" : r.tokenName,
             outcomeBadge,
             badgeClass,
             hasRolled: r.rolledInstances?.length > 0,
@@ -4537,10 +4562,10 @@ if (message.getFlag(MODULE_ID, "isResolutionSummary")) {
         const $row = $(rowEl);
         const tokenId = rowEl.dataset.tokenId;
         const record = receiptData[tokenId];
-        const perms = getClientReceiptPermissions(tokenId);
+        const perms = getClientReceiptPermissions(tokenId, record);
         const $icon = $row.find(".aer-info-icon");
 
-        if (shouldMaskEnemyName(tokenId)) {
+        if (shouldMaskEnemyName(tokenId, record)) {
             $row.find(".aer-target-name").text("Unknown Creature").attr("title", "Unknown Creature");
         }
 
@@ -4657,12 +4682,13 @@ $html.find('[data-token-id]:not(button):not(a)').each((i, el) => {
         $html.find(".target-row").each((i, rowEl) => {
             const $row = $(rowEl);
             const tokenId = rowEl.dataset.tokenId;
+            const tData = aoeData.targets?.[tokenId];
 
-            if (shouldMaskEnemyName(tokenId)) {
+            if (shouldMaskEnemyName(tokenId, tData)) {
                 $row.find(".aer-target-name").text("Unknown Creature").attr("title", "Unknown Creature");
             }
 
-            const saveVis = getEnemySaveVisibility(tokenId);
+            const saveVis = getEnemySaveVisibility(tokenId, tData);
             if (saveVis === "hideAll") {
                 $row.find(".aer-save-roll-total").remove();
             } else if (saveVis === "hideBreakdown") {
@@ -5281,6 +5307,7 @@ $html.find(".rescan-area-btn").off("click").on("click", async (event) => {
             id: tDoc.id,
             name: tDoc.name,
             img: tDoc.texture?.src || "icons/svg/mystery-man.svg",
+            isParty: isFriendlyOrOwnedToken(tDoc),
             hasRolled: false,
             rollTotal: null,
             degreeOfSuccess: null,
@@ -5393,6 +5420,7 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
             id: tDoc.id,
             name: tDoc.name,
             img: tDoc.texture?.src || "icons/svg/mystery-man.svg",
+            isParty: isFriendlyOrOwnedToken(tDoc),
             hasRolled: false,
             rollTotal: null,
             degreeOfSuccess: null,
@@ -6444,8 +6472,10 @@ $html.find(".add-targets-btn").off("click").on("click", async (event) => {
                         finalSummary = `${Math.max(0, -hpDelta)} HP lost` + (tempDelta < 0 ? ` (${Math.abs(tempDelta)} Temp)` : "");
                     }
 
+                    const tMeta = aoeData.targets?.[entry.tokenId];
                     receiptData[entry.tokenId] = {
                         ...a,
+                        isParty: !!(tMeta?.isParty || isFriendlyOrOwnedToken(resolveSceneTokenDoc(entry.tokenId))),
                         hpDelta,
                         tempDelta,
                         iwrEntries,
@@ -7029,7 +7059,7 @@ const enableNativeMastery = !isThrallHandled && hasMasteryOfLifeAndDeath(cfg.ori
             if (forcedEffect === "immune") effectType = "none";
 
             targetsData[t.id] = { 
-                id: t.id, name: t.name, img: t.texture.src, hasRolled: false, rollTotal: null, 
+                id: t.id, name: t.name, img: t.texture.src, isParty: isFriendlyOrOwnedToken(t), hasRolled: false, rollTotal: null, 
                 degreeOfSuccess: null, isHealing: effectType === "heal", isImmune: effectType === "none",
                 hasApplied: false,
                 ...(dmgTypeOverride ? { dmgTypeOverride } : {})

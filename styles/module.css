@@ -855,3 +855,43 @@
 .aer-variant-picker .aer-variant-launch-btn:hover {
   background: rgba(155, 89, 182, 0.45);
 }
+/* --- LIGHT THEME / PARCHMENT READABILITY OVERRIDES --- */
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aoe-easy-resolve-card .aer-chip-condition,
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aer-audit-shell .aer-chip-condition {
+  background: rgba(109, 40, 217, 0.14) !important;
+  border-color: rgba(109, 40, 217, 0.45) !important;
+  color: #4c1d95 !important;
+}
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aoe-easy-resolve-card .aer-chip-persist,
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aer-audit-shell .aer-chip-persist {
+  background: rgba(185, 28, 28, 0.14) !important;
+  border-color: rgba(185, 28, 28, 0.45) !important;
+  color: #991b1b !important;
+}
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aoe-easy-resolve-card .aer-chip-move,
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aer-audit-shell .aer-chip-move {
+  background: rgba(3, 105, 161, 0.14) !important;
+  border-color: rgba(3, 105, 161, 0.45) !important;
+  color: #075985 !important;
+}
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aoe-easy-resolve-card .aer-chip-note,
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aer-audit-shell .aer-chip-note {
+  background: rgba(180, 83, 9, 0.14) !important;
+  border-color: rgba(180, 83, 9, 0.45) !important;
+  color: #78350f !important;
+}
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aoe-easy-resolve-card .aer-gm-note-banner {
+  background: rgba(180, 83, 9, 0.12) !important;
+  border-color: rgba(180, 83, 9, 0.4) !important;
+  border-left-color: #b45309 !important;
+  color: #78350f !important;
+}
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aoe-easy-resolve-card .aer-gm-note-banner i {
+  color: #b45309 !important;
+}
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aoe-easy-resolve-card .aer-info-icon {
+  color: #5b21b6 !important;
+}
+:is(body.theme-light, body:not(.theme-dark), .theme-light) .aoe-easy-resolve-card .aer-info-icon:hover {
+  color: #3b0764 !important;
+}
